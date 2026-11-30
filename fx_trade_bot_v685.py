@@ -529,7 +529,7 @@ def d_gate_compute_direction(
 
     above = [x >= min_buffer_pct for x in tail]
     below = [x <= -min_buffer_pct for x in tail]
-    tail_vals = "[" + ", ".join(f"{x*100:+.4f}%" for x in tail) + "]"
+    tail_vals = "[" + ", ".join(f"{ x * 100:+.4f }%" for x in tail) + "]"
 
     if all(above):
         result = D_GATE_LONG
@@ -541,7 +541,7 @@ def d_gate_compute_direction(
     log.info(
         f"🧭 D-GATE DIAG | Close={close_last:.4f} | "
         f"EMA{ema_fast_period}={e20_last:.4f} | EMA{ema_slow_period}={e50_last:.4f} | "
-        f"Gap={dist_pct:+.4f}% (buf±{min_buffer_pct*100:.2f}%) | "
+        f"Gap={dist_pct:+.4f}% (buf±{ min_buffer_pct * 100:.2f}%) | "
         f"Tail({confirm_bars})={tail_vals} → {result}"
     )
     return result
@@ -926,7 +926,9 @@ def _load_prob_index_once(mc_cache=None):
 
     prob_index = load_prob_index(TODAY_STR, PROB_ZONE_TF)
     if not prob_index:
-        log.info(f"📤 PROB_SOURCE: D_ONLY — raw D JSON ({TODAY_STR}, tf={PROB_ZONE_TF})")
+        log.info(
+            f"📤 PROB_SOURCE: D_ONLY — raw D JSON ({TODAY_STR}, tf={PROB_ZONE_TF})"
+        )
         log.warning(
             f"⚠️ PROB-ZONE: no usable MC snapshot for {TODAY_STR} "
             f"(tf={PROB_ZONE_TF}) — probability plan uses its configured "
@@ -946,9 +948,9 @@ def _load_prob_index_once(mc_cache=None):
 # 下面在融合后按**与生成器 (prob_mc_segment.py) 完全同构**的公式重算这三块，
 # 使记录口径自洽。不改动 w_w 权重、P_UP/P_DOWN 原始计算，也不触碰任何下单逻辑。
 _FUSE_STATES = ("UP", "DOWN", "RANGE")
-_FUSE_PRIOR_GAMMA = 2.0          # 同 prob_mc_segment.PRIOR_GAMMA
-_FUSE_THRESHOLD_TAU = 0.55       # 同 prob_mc_segment.THRESHOLD_TAU
-_FUSE_MIN_WIDTH_PCT_GATE = 1.2   # 同 prob_mc_segment.MIN_WIDTH_PCT_GATE
+_FUSE_PRIOR_GAMMA = 2.0  # 同 prob_mc_segment.PRIOR_GAMMA
+_FUSE_THRESHOLD_TAU = 0.55  # 同 prob_mc_segment.THRESHOLD_TAU
+_FUSE_MIN_WIDTH_PCT_GATE = 1.2  # 同 prob_mc_segment.MIN_WIDTH_PCT_GATE
 _FUSE_DEFAULT_W_RANGE = 1.0
 _FUSE_W_RANGE_MAP = (
     ("CONSOLIDATION RANGE", 1.3),
@@ -1008,7 +1010,9 @@ def _fuse_sync_derived_blocks(d_blend, fused_p_up, fused_p_down, d_range, fused_
     dist = d_blend.get("distribution")
     pb = d_blend.get("prob_bands")
     belief = d_blend.get("belief")
-    if not (isinstance(dist, dict) and isinstance(pb, dict) and isinstance(belief, dict)):
+    if not (
+        isinstance(dist, dict) and isinstance(pb, dict) and isinstance(belief, dict)
+    ):
         return False
 
     d_lo, d_hi = _fuse_pair2(d_range)
@@ -1082,21 +1086,25 @@ def _fuse_sync_derived_blocks(d_blend, fused_p_up, fused_p_down, d_range, fused_
     spread = abs(fused_p_up - fused_p_down) / 100.0
     d_regime = d_blend.get("regime_D", "")
     w_range = _fuse_w_range(d_regime)
-    prior = _fuse_normalize({
-        "UP": fused_p_up / 100.0,
-        "DOWN": fused_p_down / 100.0,
-        "RANGE": ((1.0 - spread) ** _FUSE_PRIOR_GAMMA) * w_range,
-    })
+    prior = _fuse_normalize(
+        {
+            "UP": fused_p_up / 100.0,
+            "DOWN": fused_p_down / 100.0,
+            "RANGE": ((1.0 - spread) ** _FUSE_PRIOR_GAMMA) * w_range,
+        }
+    )
     likelihood = {s: round(1.0 / len(_FUSE_STATES), 4) for s in _FUSE_STATES}
     belief["prior"] = {s: prior[s] for s in _FUSE_STATES}
     belief["posterior"] = {s: prior[s] for s in _FUSE_STATES}
     belief["likelihood"] = dict(likelihood)
-    belief["evidence"] = [{
-        "name": "regime",
-        "value": d_regime,
-        "spread": round(spread, 4),
-        "likelihood": dict(likelihood),
-    }]
+    belief["evidence"] = [
+        {
+            "name": "regime",
+            "value": d_regime,
+            "spread": round(spread, 4),
+            "likelihood": dict(likelihood),
+        }
+    ]
     order = sorted(_FUSE_STATES, key=lambda s: prior[s], reverse=True)
     belief["edge"] = {
         "argmax": order[0],
@@ -1108,11 +1116,11 @@ def _fuse_sync_derived_blocks(d_blend, fused_p_up, fused_p_down, d_range, fused_
     price = _fuse_num(d_blend.get("current_price"))
     range_pct = ((f_hi - f_lo) / price * 100.0) if (price and price > 0) else None
     narrow = range_pct is None or range_pct < _FUSE_MIN_WIDTH_PCT_GATE
-    degenerate = bool(dist.get("degenerate", False)) or bool(pb.get("degenerate", False))
+    degenerate = bool(dist.get("degenerate", False)) or bool(
+        pb.get("degenerate", False)
+    )
     belief["verdict"] = (
-        "NO_EDGE"
-        if (degenerate or narrow or prior[order[0]] < tau)
-        else order[0]
+        "NO_EDGE" if (degenerate or narrow or prior[order[0]] < tau) else order[0]
     )
     return True
 
@@ -1154,11 +1162,13 @@ PROB_USE_FUSED = _opt("PROB_USE_FUSED", True)
 #     → 逐对精确复现修复前结果（误差 < 0.15pp）。
 # 切换: env OPT_FUSION_WEIGHT_MODE 或 config OPT_FUSION_WEIGHT_MODE。
 FUSION_WEIGHT_MODE = _opt_str("FUSION_WEIGHT_MODE", "CONSERVATIVE_DECAY")
-BASE_W_WEIGHT = float(cfg_bot("BASE_W_WEIGHT", 0.55))     # W 基础先验：略偏长期
-MAX_W_WEIGHT = float(cfg_bot("MAX_W_WEIGHT", 0.70))       # W 上限：避免单边主导
-MIN_W_WEIGHT = float(cfg_bot("MIN_W_WEIGHT", 0.40))       # W 下限：分歧极大时略偏 D
-DECAY_RATE = float(cfg_bot("DECAY_RATE", 0.30))           # 分歧→权重衰减（10%分歧 → −3%）
-CONFIDENCE_DECAY = float(cfg_bot("CONFIDENCE_DECAY", 0.50))  # 分歧→信心衰减（10%分歧 → −5%）
+BASE_W_WEIGHT = float(cfg_bot("BASE_W_WEIGHT", 0.55))  # W 基础先验：略偏长期
+MAX_W_WEIGHT = float(cfg_bot("MAX_W_WEIGHT", 0.70))  # W 上限：避免单边主导
+MIN_W_WEIGHT = float(cfg_bot("MIN_W_WEIGHT", 0.40))  # W 下限：分歧极大时略偏 D
+DECAY_RATE = float(cfg_bot("DECAY_RATE", 0.30))  # 分歧→权重衰减（10%分歧 → −3%）
+CONFIDENCE_DECAY = float(
+    cfg_bot("CONFIDENCE_DECAY", 0.50)
+)  # 分歧→信心衰减（10%分歧 → −5%）
 
 # ─── INIT FOLDERS & LOGGING ──────────────────────────────────────────────────
 RESULTS_DIR.mkdir(exist_ok=True)
@@ -1502,9 +1512,7 @@ log.info(f"📦 Lot size: {DEFAULT_LOT_SIZE}  (source: {_lot_source})")
 # The minimum probability-factor rung is environment-specific.
 _MIN_LOT_KEY = "MIN_LOT_LIVE" if LIVE_MODE else "MIN_LOT_DEMO"
 PROB_ZONE_CFG["MIN_LOT"] = PROB_ZONE_CFG.get(_MIN_LOT_KEY, 1 if LIVE_MODE else 1000)
-log.info(
-    f"🎚️ Probability min lot: {PROB_ZONE_CFG['MIN_LOT']} units [{_ENV_LABEL}]"
-)
+log.info(f"🎚️ Probability min lot: {PROB_ZONE_CFG['MIN_LOT']} units [{_ENV_LABEL}]")
 
 _prof = get_oanda_profile("live" if LIVE_MODE else "practice")
 api = _prof["oanda_client"]
@@ -2679,9 +2687,7 @@ def main():
                         max(BASE_W_WEIGHT - deviation * DECAY_RATE, MIN_W_WEIGHT),
                         MAX_W_WEIGHT,
                     )
-                    effective_confidence = max(
-                        0.5, 1.0 - deviation * CONFIDENCE_DECAY
-                    )
+                    effective_confidence = max(0.5, 1.0 - deviation * CONFIDENCE_DECAY)
                 d_weight = 1.0 - w_weight
                 # blend_position_scale 仅作为「方向强度」之外的乘子，不改 base_lot / 风控上限
                 blend_position_scale = effective_confidence
@@ -3454,14 +3460,21 @@ def main():
                     _pip = pip_cache.get(pair, 0.0)
                     # 套牢判断：LONG 现价 < entry - threshold；SHORT 现价 > entry + threshold
                     if _sig_dir == "BUY":
-                        _underwater_pips = (_entry - current) / _pip if _pip > 0 else 0.0
+                        _underwater_pips = (
+                            (_entry - current) / _pip if _pip > 0 else 0.0
+                        )
                     else:
-                        _underwater_pips = (current - _entry) / _pip if _pip > 0 else 0.0
+                        _underwater_pips = (
+                            (current - _entry) / _pip if _pip > 0 else 0.0
+                        )
                     _underwater = _underwater_pips >= PYRAMID_UNDERWATER_PIPS
                     # 统计该 pair 已有多少笔自有交易（含首单），用于限制补仓次数
                     _all_owned = [
-                        t for t in list_open_trades(api, OANDA_ACCOUNT_ID, oanda)
-                        if (t.get("client_ext_id") or "").startswith(OWNER_CLIENT_EXT_ID)
+                        t
+                        for t in list_open_trades(api, OANDA_ACCOUNT_ID, oanda)
+                        if (t.get("client_ext_id") or "").startswith(
+                            OWNER_CLIENT_EXT_ID
+                        )
                     ]
                     _n_owned = len(_all_owned)
                     _target_rung, _add_on = next_prob_rung_up(
@@ -3738,9 +3751,7 @@ def main():
                     "oanda": oanda,
                     "direction": direction,
                     "atr_pct": (
-                        round(_wr["atr_pct"], 4)
-                        if _wr["atr_pct"] is not None
-                        else None
+                        round(_wr["atr_pct"], 4) if _wr["atr_pct"] is not None else None
                     ),
                     "atr_current": _wr["atr_current"],
                     "atr_median": _wr["atr_median"],
