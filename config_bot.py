@@ -142,6 +142,9 @@ def build_profile_cfg(profile_id: int) -> Dict:
         "WEIGHT_MC": p["WEIGHTS"]["M"],
         "TREND_G_ENABLED": p.get("TREND_G_ENABLED", False),
         "TREND_G_ADX_MODULATION": p.get("TREND_G_ADX_MODULATION", False),
+        "MOMENTUM_BONUS_REQUIRE_MTF_AGREE": p.get(
+            "MOMENTUM_BONUS_REQUIRE_MTF_AGREE", False
+        ),
         "MIN_CONVICTION": p["MIN_CONVICTION"],
         "MIN_GAP": p.get("MIN_GAP", d["MIN_GAP"]),
         "MIN_STRENGTH_GAP": p.get("MIN_GAP", d["MIN_GAP"]),

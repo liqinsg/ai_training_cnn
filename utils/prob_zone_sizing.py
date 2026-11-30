@@ -415,6 +415,11 @@ def _width_pct(rec: Dict[str, Any]) -> Optional[float]:
     return (upper - lower) / price * 100.0
 
 
+def range_width_pct(rec: Any) -> Optional[float]:
+    """Public helper returning a bundle's range_90 width as percent of price."""
+    return _width_pct(rec) if isinstance(rec, dict) else None
+
+
 def _p_up_down(rec: Dict[str, Any]) -> "tuple":
     """返回 (p_up, p_down)；非法 / 不自洽 → (None, None)（fail-closed）。"""
     if not isinstance(rec, dict):
@@ -460,6 +465,7 @@ def _base_plan(
     conv: Optional[float] = None,
     width_pct: Optional[float] = None,
     risk_cap: Optional[float] = None,
+    r_ref: Optional[float] = None,
     regime_mult: Optional[float] = None,
     tp_pips: Optional[float] = None,
     tp_scale: float = 1.0,
@@ -485,6 +491,7 @@ def _base_plan(
         "conv": conv,
         "W": width_pct,
         "risk_cap": risk_cap,
+        "r_ref": r_ref,
         "regime_mult": regime_mult,
         "f_lo": f_lo,
         "size_scale": float(size_scale),
@@ -570,6 +577,7 @@ def compute_prob_plan(
     current_price: Any = None,
     pip_value: Any = None,
     regime: Any = None,
+    r_ref_override: Any = None,
 ) -> Dict[str, Any]:
     """单个 pair 的概率路线计划（永不抛异常，永远返回完整契约）。
 
@@ -654,10 +662,15 @@ def compute_prob_plan(
             _as_float(_cfg_get(cfg_dict, "F_LO", _CFG_FALLBACK["F_LO"]), 0.25),
         )
         width_pct = _width_pct(record)
+        r_ref_pct = _as_float(r_ref_override)
+        if r_ref_pct is None or r_ref_pct <= 0.0:
+            r_ref_pct = _as_float(
+                _cfg_get(cfg_dict, "R_REF", _CFG_FALLBACK["R_REF"]), 2.0
+            )
         risk_cap = (
             _risk_cap(
                 width_pct,
-                _as_float(_cfg_get(cfg_dict, "R_REF", _CFG_FALLBACK["R_REF"]), 2.0),
+                r_ref_pct,
                 _as_float(_cfg_get(cfg_dict, "C_LO", _CFG_FALLBACK["C_LO"]), 0.25),
             )
             if width_pct is not None
@@ -720,6 +733,7 @@ def compute_prob_plan(
             conv=conv,
             width_pct=width_pct,
             risk_cap=risk_cap,
+            r_ref=r_ref_pct,
             regime_mult=regime_mult,
             tp_pips=tp_pips,
             tp_scale=tp_scale,
@@ -752,6 +766,7 @@ def format_prob_audit(pair: str, direction: str, plan: Optional[Dict[str, Any]])
             f"S={_num(safe.get('S'), 3)}",
             f"conv={_num(safe.get('conv'))}",
             f"W%={_num(safe.get('W'), 2)}",
+            f"R_REF%={_num(safe.get('r_ref'), 2)}",
             f"risk_cap={_num(safe.get('risk_cap'))}",
             f"regime_mult={_num(safe.get('regime_mult'))}",
             f"size_scale={_num(safe.get('size_scale'))}",

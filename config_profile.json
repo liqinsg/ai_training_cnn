@@ -194,6 +194,7 @@
             "D_GATE_ENABLED": true,
             "MAX_OPEN": 6,
             "TOP_N": 3,
+            "MOMENTUM_BONUS_REQUIRE_MTF_AGREE": false,
             "ACCOUNT_SUFFIX": "002",
             "account_id_demo": "101-003-39389016-002",
             "account_id_live": "001-003-21515688-002",
