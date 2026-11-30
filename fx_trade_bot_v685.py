@@ -529,7 +529,7 @@ def d_gate_compute_direction(
 
     above = [x >= min_buffer_pct for x in tail]
     below = [x <= -min_buffer_pct for x in tail]
-    tail_vals = "[" + ", ".join(f"{ x * 100:+.4f }%" for x in tail) + "]"
+    tail_vals = "[" + ", ".join(f"{x * 100:+.4f }%" for x in tail) + "]"
 
     if all(above):
         result = D_GATE_LONG
@@ -541,7 +541,7 @@ def d_gate_compute_direction(
     log.info(
         f"🧭 D-GATE DIAG | Close={close_last:.4f} | "
         f"EMA{ema_fast_period}={e20_last:.4f} | EMA{ema_slow_period}={e50_last:.4f} | "
-        f"Gap={dist_pct:+.4f}% (buf±{ min_buffer_pct * 100:.2f}%) | "
+        f"Gap={dist_pct:+.4f}% (buf±{min_buffer_pct * 100:.2f}%) | "
         f"Tail({confirm_bars})={tail_vals} → {result}"
     )
     return result
@@ -2768,12 +2768,12 @@ def main():
                         f"blend_complete=False（保留原始 D 派生值）"
                     )
                 log.info(
-                    f"🧬 FUSION [{p}] w_w={w_weight:.0%} dev={deviation*100:.0f}pp "
+                    f"🧬 FUSION [{p}] w_w={w_weight:.0%} dev = {deviation * 100:.0f}pp "
                     f"conf={effective_confidence:.0%} scale={blend_position_scale:.2f} "
                     f"mode={FUSION_WEIGHT_MODE} | "
                     f"P_UP D={d_up:.1f} W={w_up:.1f} → {fused_p_up:.1f}% | "
-                    f"range W={[round(w_lo,5), round(w_hi,5)]} D={[round(d_lo,5), round(d_hi,5)]} "
-                    f"→ [{round(fused_range_lo,5)}, {round(fused_range_hi,5)}]"
+                    f"range W={[round(w_lo, 5), round(w_hi, 5)]} D={[round(d_lo, 5), round(d_hi, 5)]} "
+                    f"→ [{round(fused_range_lo, 5)}, {round(fused_range_hi, 5)}]"
                 )
         elif PROFILE_ID != 2:
             log.info(f"ℹ️ Profile {PROFILE_ID} — using pure D bundle (no W blend)")
@@ -2963,7 +2963,7 @@ def main():
                 other_trades = list_open_trades(api, OANDA_ACCOUNT_ID, oanda_inst)
                 trade_summary = (
                     ", ".join(
-                        f"{t['trade_id']}(units={t['units']}, client_ext_id={t.get('client_ext_id','')})"
+                        f"{t['trade_id']}(units={t['units']}, client_ext_id={t.get('client_ext_id', '')})"
                         for t in other_trades
                     )
                     or "(no per-trade data from OpenTrades)"
@@ -3354,12 +3354,12 @@ def main():
             tag = "✅" if w["PASS"] else "❌"
             log.info(
                 f"{tag} SCORE {pair} {direction} | "
-                f"S={w['S']:5.1f}×{W_S:.2f}={w['S']*W_S:4.1f}  "
-                f"R={w['R']:5.1f}×{W_R:.2f}={w['R']*W_R:4.1f}  "
-                f"G={w['G']:5.1f}×{W_G:.2f}={w['G']*W_G:4.1f}  "
-                f"A={w['A']:5.1f}×{W_A:.2f}={w['A']*W_A:4.1f}  "
-                f"X={w['X']:5.1f}×{W_X:.2f}={w['X']*W_X:4.1f}  "
-                f"M={w['M']:5.1f}×{W_M:.2f}={w['M']*W_M:4.1f}  | FINAL={w['FINAL']:.2f}"
+                f"S={w['S']:5.1f}×{W_S:.2f}={w['S'] *W_S:4.1f}  "
+                f"R={w['R']:5.1f}×{W_R:.2f}={w['R'] *W_R:4.1f}  "
+                f"G={w['G']:5.1f}×{W_G:.2f}={w['G'] *W_G:4.1f}  "
+                f"A={w['A']:5.1f}×{W_A:.2f}={w['A'] *W_A:4.1f}  "
+                f"X={w['X']:5.1f}×{W_X:.2f}={w['X'] *W_X:4.1f}  "
+                f"M={w['M']:5.1f}×{W_M:.2f}={w['M'] *W_M:4.1f}  | FINAL={w['FINAL']:.2f}"
             )
             log.info(
                 f"🎛️ MC-DIAG {pair}: P_UP={mc_pct_up:.1f}% "
