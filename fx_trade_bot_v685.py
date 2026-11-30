@@ -529,7 +529,7 @@ def d_gate_compute_direction(
 
     above = [x >= min_buffer_pct for x in tail]
     below = [x <= -min_buffer_pct for x in tail]
-    tail_vals = "[" + ", ".join(f"{x * 100:+.4f }%" for x in tail) + "]"
+    tail_vals = "[" + ", ".join(f"{x * 100:+.4f}%" for x in tail) + "]"
 
     if all(above):
         result = D_GATE_LONG
@@ -2567,9 +2567,9 @@ def main():
     if not D_GATE_ENABLED:
         log.info("🧭 D-GATE: DISABLED — skipped entirely per profile config")
         D_GATE_DIRECTIONS.update({inst: D_GATE_BOTH for inst in ALL_PAIRS})
-        SKIP_DGATE = True
+        # SKIP_DGATE = True
     else:
-        SKIP_DGATE = False
+        # SKIP_DGATE = False
         log.info("[STEP 2.5] D-GATE — H1 Direction Locks...")
         # Need ALL_PAIRS (not just selected) because WhiteList filter happens
         # later, and USD-group majority works better if we see the whole pool.
