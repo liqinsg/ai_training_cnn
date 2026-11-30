@@ -1344,8 +1344,7 @@ if not REVISE_OWNED_POSITION:
 # 详见 docs/NEXT_DEV_PLAN_20261117.md §2.1，可逆：OPT_RISK_PARITY_SIZING=1。
 RISK_PARITY_SIZING = _opt("RISK_PARITY_SIZING", False)
 log.info(
-    "🎯 RISK-PARITY SIZING: "
-    + (
+    "🎯 RISK-PARITY SIZING: " + (
         "ON (size_units ← units_l2)"
         if RISK_PARITY_SIZING
         else "OFF (shadow only → logs/sizing_shadow_*.jsonl)"
@@ -1360,8 +1359,7 @@ log.info(
 # 详见 docs/NEXT_DEV_PLAN_20261117.md §3.1，可逆：OPT_WIDE_RANGE_SHADOW=0。
 WIDE_RANGE_SHADOW = _opt("WIDE_RANGE_SHADOW", True)
 log.info(
-    "📏 WIDE-RANGE SHADOW: "
-    + (
+    "📏 WIDE-RANGE SHADOW: " + (
         "ON (shadow only → logs/wide_range_shadow_*.jsonl)"
         if WIDE_RANGE_SHADOW
         else "OFF"
@@ -1377,8 +1375,7 @@ log.info(
 # 可逆：OPT_MC_BOUNDARY_WATCH=0。
 MC_BOUNDARY_WATCH = _opt("MC_BOUNDARY_WATCH", True)
 log.info(
-    "🎯 MC-BOUNDARY WATCH: "
-    + (
+    "🎯 MC-BOUNDARY WATCH: " + (
         "ON (observe only → logs/mc_boundary_watch_*.jsonl)"
         if MC_BOUNDARY_WATCH
         else "OFF"
@@ -1412,8 +1409,7 @@ PYRAMID_ENABLED = _opt("PYRAMID_ENABLED", False)
 PYRAMID_MAX_LEVELS = cfg_bot("PYRAMID_MAX_LEVELS", 1)  # 最多补仓次数（不含首单）
 PYRAMID_UNDERWATER_PIPS = cfg_bot("PYRAMID_UNDERWATER_PIPS", 0.0)  # 套牢多少 pips 才补
 log.info(
-    "🔺 PYRAMID (补仓): "
-    + (
+    "🔺 PYRAMID (补仓): " + (
         f"ON | max_levels={PYRAMID_MAX_LEVELS} | underwater>={PYRAMID_UNDERWATER_PIPS}p"
         if PYRAMID_ENABLED
         else "OFF (SKIP DUPLICATE preserved)"
@@ -1552,10 +1548,7 @@ log.info(
 )
 # [OPT-13] real money + real orders: demand an explicit env acknowledgement
 if (
-    LIVE_MODE
-    and not DRY_RUN_MODE
-    and _opt("REQUIRE_LIVE_CONFIRM", False)
-    and os.getenv("CONFIRM_LIVE") != "YES"
+    LIVE_MODE and not DRY_RUN_MODE and _opt("REQUIRE_LIVE_CONFIRM", False) and os.getenv("CONFIRM_LIVE") != "YES"
 ):
     parser.error(
         "LIVE + EXECUTE blocked: set CONFIRM_LIVE=YES (OPT_REQUIRE_LIVE_CONFIRM is on)"
@@ -2007,8 +2000,7 @@ def build_top_pairs(
                 seen.add(pair)
                 mapping_hits.append((pair, oanda_inst))
                 pair_gap = (
-                    strength_scores[candidate["base"]]
-                    - strength_scores[candidate["quote"]]
+                    strength_scores[candidate["base"]] - strength_scores[candidate["quote"]]
                 )
                 candidates.append(
                     {
@@ -2587,9 +2579,7 @@ def main():
             p
             for p in ALL_PAIRS
             if not (
-                _opt("DGATE_WHITELIST_ONLY", True)
-                and ALLOWED_PAIRS is not None
-                and p not in ALLOWED_PAIRS
+                _opt("DGATE_WHITELIST_ONLY", True) and ALLOWED_PAIRS is not None and p not in ALLOWED_PAIRS
             )
         ]
         for pair in _dgate_pairs:
@@ -2694,8 +2684,7 @@ def main():
                 fused_p_up = w_up * w_weight + d_up * d_weight
                 fused_p_down = 100.0 - fused_p_up
                 fused_ann_drift = (
-                    w.get("ann_drift_pct", 0) * w_weight
-                    + d.get("ann_drift_pct", 0) * d_weight
+                    w.get("ann_drift_pct", 0) * w_weight + d.get("ann_drift_pct", 0) * d_weight
                 )
                 w_lo, w_hi = w.get("range_90", [0, 0])
                 d_lo, d_hi = d.get("range_90", [0, 0])
@@ -2965,8 +2954,7 @@ def main():
                     ", ".join(
                         f"{t['trade_id']}(units={t['units']}, client_ext_id={t.get('client_ext_id', '')})"
                         for t in other_trades
-                    )
-                    or "(no per-trade data from OpenTrades)"
+                    ) or "(no per-trade data from OpenTrades)"
                 )
                 log.warning(
                     f"⚠️  {pair}: INSTRUMENT has aggregate position but NO owned trade — "
@@ -3142,8 +3130,7 @@ def main():
     )
     signal_eval_pairs = list(
         dict.fromkeys(
-            selected_pairs
-            + [
+            selected_pairs + [
                 p
                 for p in pair_data.keys()
                 if open_pos_by_oanda.get(YAHOO_TO_OANDA.get(p), False)
@@ -3354,12 +3341,12 @@ def main():
             tag = "✅" if w["PASS"] else "❌"
             log.info(
                 f"{tag} SCORE {pair} {direction} | "
-                f"S={w['S']:5.1f}×{W_S:.2f}={w['S'] *W_S:4.1f}  "
-                f"R={w['R']:5.1f}×{W_R:.2f}={w['R'] *W_R:4.1f}  "
-                f"G={w['G']:5.1f}×{W_G:.2f}={w['G'] *W_G:4.1f}  "
-                f"A={w['A']:5.1f}×{W_A:.2f}={w['A'] *W_A:4.1f}  "
-                f"X={w['X']:5.1f}×{W_X:.2f}={w['X'] *W_X:4.1f}  "
-                f"M={w['M']:5.1f}×{W_M:.2f}={w['M'] *W_M:4.1f}  | FINAL={w['FINAL']:.2f}"
+                f"S={w['S']:5.1f} × {W_S:.2f}={w['S'] * W_S:4.1f}  "
+                f"R={w['R']:5.1f} × {W_R:.2f}={w['R'] * W_R:4.1f}  "
+                f"G={w['G']:5.1f} × {W_G:.2f}={w['G'] * W_G:4.1f}  "
+                f"A={w['A']:5.1f} × {W_A:.2f}={w['A'] * W_A:4.1f}  "
+                f"X={w['X']:5.1f} × {W_X:.2f}={w['X'] * W_X:4.1f}  "
+                f"M={w['M']:5.1f} × {W_M:.2f}={w['M'] * W_M:4.1f}  | FINAL={w['FINAL']:.2f}"
             )
             log.info(
                 f"🎛️ MC-DIAG {pair}: P_UP={mc_pct_up:.1f}% "
@@ -3483,10 +3470,7 @@ def main():
                         min_units=PROB_ZONE_CFG.get("MIN_LOT", 1),
                     )
                     _can_pyramid = (
-                        _underwater
-                        and _cur_units < DEFAULT_LOT_SIZE
-                        and _n_owned <= PYRAMID_MAX_LEVELS
-                        and _add_on > 0
+                        _underwater and _cur_units < DEFAULT_LOT_SIZE and _n_owned <= PYRAMID_MAX_LEVELS and _add_on > 0
                     )
                     log.info(
                         f"🔺 PYRAMID-CHECK {pair} {_sig_dir} | cur={_cur_units} "
@@ -3998,8 +3982,7 @@ def main():
 
     if trade_lines:
         summary = (
-            f"🤖 v{VERSION} {PROFILE_LABEL} RUN COMPLETE — {ACCOUNT_NAME}\n\n"
-            + "\n".join(trade_lines.values())
+            f"🤖 v{VERSION} {PROFILE_LABEL} RUN COMPLETE — {ACCOUNT_NAME}\n\n" + "\n".join(trade_lines.values())
         )
         send_telegram_message(summary)
     else:

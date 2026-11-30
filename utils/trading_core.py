@@ -25,8 +25,9 @@ from config import (
 # correct Demo/Live token + client + account instead of the legacy hardcoded
 # `config.OANDA_ENV = "practice"`. Falls back to the config values if the
 # profile carries no client.
+
 from config_oanda import (
-    OANDA_ACCOUNT_ID,
+    OANDA_ACCOUNT_ID as _DEFAULT_ACCOUNT_ID,
     OANDA_API_TOKEN,
     OANDA_ENV,
     get_oanda_profile,
@@ -37,8 +38,12 @@ _oanda_profile = get_oanda_profile()
 oanda_client = _oanda_profile["oanda_client"] or API(
     access_token=OANDA_API_TOKEN, environment=OANDA_ENV
 )
-if _oanda_profile["account_ids"]:
-    OANDA_ACCOUNT_ID = _oanda_profile["account_ids"][0]
+OANDA_ACCOUNT_ID = (
+    _oanda_profile["account_ids"][0]
+    if _oanda_profile["account_ids"]
+    else _DEFAULT_ACCOUNT_ID
+)
+
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if USE_GEMINI_AI else None
 
 
@@ -137,7 +142,7 @@ def verify_sl_tp_on_trade(trade_id: str, instrument: str) -> None:
             oanda_client,
             trades_mod.TradeDetails(OANDA_ACCOUNT_ID, trade_id),
             label=f"TradeDetails/{trade_id}",
-        ).response
+        )
         sl = resp["trade"].get("stopLossOrder", {})
         tp = resp["trade"].get("takeProfitOrder", {})
         (
@@ -154,14 +159,13 @@ def get_recent_range(
 ) -> tuple[float, float, float] | None:
     inst_mod = importlib.import_module("oandapyV20.endpoints.instruments")
     try:
-
         resp = request_with_retry(
             oanda_client,
             inst_mod.InstrumentsCandles(
                 instrument, params={"count": lookback + 1, "granularity": granularity}
             ),
             label=f"InstrumentsCandles/{instrument}/{granularity}",
-        ).response
+        )
         candles = [c for c in resp["candles"] if c["complete"]]
         if len(candles) < lookback:
             return None
@@ -194,11 +198,9 @@ def execute_market_trade(signal, units_override=None):
         ask = float(resp["prices"][0]["asks"][0]["price"])
         bid = float(resp["prices"][0]["bids"][0]["price"])
         if (
-            signal.action == "BUY"
-            and (signal.stop_loss >= ask or signal.take_profit <= ask)
+            signal.action == "BUY" and (signal.stop_loss >= ask or signal.take_profit <= ask)
         ) or (
-            signal.action == "SELL"
-            and (signal.stop_loss <= bid or signal.take_profit >= bid)
+            signal.action == "SELL" and (signal.stop_loss <= bid or signal.take_profit >= bid)
         ):
             print("[EXEC] Invalid SL/TP")
             return False
@@ -284,14 +286,23 @@ def validate_signal_with_fundamentals(signal: dict, sentiment: str) -> tuple[boo
     Return JSON: {{"approve": true/false, "reason": "..."}}
     """
     try:
+        # res = gemini_client.models.generate_content(
+        #     model=GEMINI_NEWS_MODEL, contents=prompt, temperature=0.0
+        # )
         res = gemini_client.models.generate_content(
-            model=GEMINI_NEWS_MODEL, contents=prompt, temperature=0.0
+            model=GEMINI_NEWS_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=0.0),
         )
+
         data = json.loads(res.text.strip("`json \n"))
         return data.get("approve", True), data.get("reason", "")
+    # except Exception as e:
+    #     print(f"[VALIDATION ERROR] {e}")
+    #     return True, "Validation skipped"
     except Exception as e:
         print(f"[VALIDATION ERROR] {e}")
-        return True, "Validation skipped"
+        return False, f"Validation failed: {e}"
 
 
 def get_news_risk_bias(pair: str) -> dict:
@@ -469,7 +480,5 @@ def forex_market_closed():
     wd = now.weekday()
 
     return (
-        wd == 5
-        or (wd == 6 and now.hour < 21)  # Saturday
-        or (wd == 4 and now.hour >= 21)  # Sunday before open  # Friday after close
+        wd == 5 or (wd == 6 and now.hour < 21) or (wd == 4 and now.hour >= 21)  # Saturday and Sunday before open  # Friday after close
     )
