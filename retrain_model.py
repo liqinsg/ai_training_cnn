@@ -17,6 +17,7 @@ from sklearn.metrics import accuracy_score, roc_auc_score
 
 import config
 from data_pipeline import FeatureConfig, FeatureEngine, DataFetcher, ModelWrapper
+from telegram_message import send_telegram_message
 
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE_DIR))
@@ -347,6 +348,6 @@ if __name__ == "__main__":
         logger.info("\n🎉 RETRAINING COMPLETE! Restart your bot to use new model.")
 
     except Exception as e:
-        log.exception(f"Fatal error in retrain_model.py main loop")
+        logger.exception("Fatal error in retrain_model.py main loop")
         send_telegram_message(f"❌ retrain_model.py FATAL ERROR: {e}")
         raise
