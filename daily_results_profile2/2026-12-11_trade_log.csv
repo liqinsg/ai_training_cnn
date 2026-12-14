@@ -1,0 +1,3 @@
+trade_id,instrument,direction,units,entry_price,exit_price,sl_price,tp_price,pips,realized_pl,exit_reason,open_time,close_time,account,profile
+1387,USD_JPY,long,1,161.167,161.53,160.54,161.76,36.3,0.0029,ACTIVE,2026-12-10T11:16:19.604879574Z,2026-12-11T06:16:59.605823409Z,001-003-21515688-002,profile2
+12733,USD_JPY,long,1250,161.167,161.339,160.54,161.76,17.2,1.3192,ACTIVE,2026-12-10T11:16:17.046382440Z,2026-12-11T07:16:19.013095663Z,101-003-39389016-002,profile2

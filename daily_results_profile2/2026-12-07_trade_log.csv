@@ -1,0 +1,3 @@
+trade_id,instrument,direction,units,entry_price,exit_price,sl_price,tp_price,pips,realized_pl,exit_reason,open_time,close_time,account,profile
+1261,EUR_USD,short,2,1.08106,1.0864,1.0864,1.07507,-53.4,-0.0139,SL,2026-12-03T14:46:11.638810986Z,2026-12-07T10:44:43.288446927Z,001-003-21515688-002,profile2
+12626,EUR_CHF,short,1250,0.91989,0.92556,0.92556,0.9139,-56.7,-8.4036,SL,2026-12-03T00:01:32.044526962Z,2026-12-07T11:05:14.812687144Z,101-003-39389016-002,profile2
