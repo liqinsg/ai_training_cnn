@@ -31,6 +31,52 @@ logger = get_logger("fx_trade_bot_utils")
 
 
 # ============================================================================
+# SCALE-OUT (batch take-profit) — one trade, trimmed in parts
+# ============================================================================
+# Gated OFF by default. When SCALE_OUT_ENABLED=1 and the caller supplies MC
+# quantiles, DynamicPositionManager trims an open trade at the MC q80 band
+# (bank half) and at the q95 band (bank the remainder) with REDUCE_ONLY MARKET
+# orders, so the surviving units keep their SL/TP. This changes the SIZE taken
+# off the table, never the R:R itself.
+_SCALE_OUT_ENABLED = os.getenv("SCALE_OUT_ENABLED", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+_SCALE_OUT_STATE_DIR = Path(__file__).resolve().parent / "logs"
+
+
+def _scale_out_state_path(account_id: str) -> Path:
+    return _SCALE_OUT_STATE_DIR / f"scale_out_state_{account_id}.json"
+
+
+def _load_scale_out_state(account_id: str) -> dict:
+    path = _scale_out_state_path(account_id)
+    if not path.exists():
+        return {}
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        logger.warning(
+            f"⚠️ load scale_out state FAILED ({path.name}): {e} — starting fresh"
+        )
+        return {}
+
+
+def _save_scale_out_state(account_id: str, state: dict) -> None:
+    path = _scale_out_state_path(account_id)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(state, f, indent=2, sort_keys=True)
+    except Exception as e:
+        logger.warning(f"⚠️ save scale_out state FAILED ({path.name}): {e}")
+
+
+# ============================================================================
 # OANDA READ RETRY
 # ============================================================================
 # OANDA intermittently rejects a *burst* of read calls with HTTP 403
@@ -1313,9 +1359,29 @@ class DynamicPositionManager:
             logger.error(f"   ❌ SL update failed: {e}")
             return False
 
-    def update_all(self, pair_data: dict, close_position_fn=None):
+    def update_all(
+        self, pair_data: dict, close_position_fn=None, mc_quantiles_by_pair=None
+    ):
         BAR_HOURS = {"15m": 0.25, "1H": 1, "H4": 4, "D": 24}
         bar_hours = BAR_HOURS.get(self.timeframe, 4)
+
+        # ── Scale-out setup (OFF unless SCALE_OUT_ENABLED=1) ──
+        reduce_position_fn = None
+        scale_out_targets_fn = None
+        if _SCALE_OUT_ENABLED and mc_quantiles_by_pair:
+            try:
+                from utils.trading_core import (
+                    reduce_position as reduce_position_fn,
+                    scale_out_targets as scale_out_targets_fn,
+                )
+            except Exception as e:
+                logger.warning(f"⚠️ scale-out import failed, disabled this run: {e}")
+                reduce_position_fn = scale_out_targets_fn = None
+        _scale_out_on = reduce_position_fn is not None and scale_out_targets_fn is not None
+        scale_out_state = _load_scale_out_state(self.account_id) if _scale_out_on else {}
+        scale_out_seen: set[str] = set()
+        scale_out_dirty = False
+
         for pair, info in pair_data.items():
             instrument = info["oanda"]
             df = info.get("df")
@@ -1378,6 +1444,46 @@ class DynamicPositionManager:
                         except TypeError:
                             close_position_fn(instrument)
                     continue
+
+                # ── Scale-out: bank parts at the MC q80 / q95 bands ──
+                if _scale_out_on and not self.dry_run:
+                    _qs = mc_quantiles_by_pair.get(pair)
+                    _ladder = scale_out_targets_fn(_qs, side) if _qs else []
+                    if _ladder:
+                        _key = f"{instrument}|{tid}"
+                        scale_out_seen.add(_key)
+                        _entry = scale_out_state.setdefault(
+                            _key, {"orig": abs(units), "fired": []}
+                        )
+                        _orig = int(_entry.get("orig") or abs(units))
+                        _fired = set(_entry.get("fired") or [])
+                        _remaining = abs(units)
+                        _full_closed = False
+                        for _idx, (_target, _frac) in enumerate(_ladder):
+                            if _idx in _fired:
+                                continue
+                            _crossed = (
+                                current_price >= _target
+                                if side == "long"
+                                else current_price <= _target
+                            )
+                            if not _crossed:
+                                continue
+                            _want = max(1, min(int(round(_orig * _frac)), _remaining))
+                            logger.info(
+                                f"🪜 SCALE-OUT {pair} #{tid}: price={current_price:.{decimals}f} "
+                                f"crosses band{_idx}={_target:.{decimals}f} → reduce "
+                                f"{_frac * 100:.0f}% ({_want}u of {_remaining}u left)"
+                            )
+                            if reduce_position_fn(instrument, units=_want):
+                                _fired.add(_idx)
+                                _remaining -= _want
+                                if _remaining <= 0:
+                                    _full_closed = True
+                        _entry["fired"] = sorted(_fired)
+                        scale_out_dirty = True
+                        if _full_closed:
+                            continue
 
                 tp_updated_this_cycle = False
                 sl_updated_this_cycle = False
@@ -1514,6 +1620,12 @@ class DynamicPositionManager:
                         f"profit={profit_pips:.1f}p{hold_extra} "
                         f"reason={reason}"
                     )
+
+        if _scale_out_on and scale_out_dirty:
+            _save_scale_out_state(
+                self.account_id,
+                {k: v for k, v in scale_out_state.items() if k in scale_out_seen},
+            )
 
 
 # ============================================================================
@@ -1926,7 +2038,6 @@ def audit_owned_closed_trades(
     logs_dir,
     results_dir=None,
     profile_name: str = "",
-    lookback_days: int = 3,
     count: int = 200,
 ) -> dict:
     """Audit broker-side closes for this bot/profile; append to a jsonl trail.
@@ -1935,9 +2046,11 @@ def audit_owned_closed_trades(
     id/tag), classifies each close as ``TP / SL / ACTIVE`` from the closing
     transaction reason (falling back to the SL/TP order state persisted on the
     trade), then appends new rows to ``<logs_dir>/exit_audit_YYYYMMDD.jsonl``,
-    deduped by trade_id across the lookback window. When ``results_dir`` is
-    given, the day's ``YYYY-MM-DD_trade_log.csv`` is rebuilt from that trail
-    (CSV 用带短横的 UTC 日期，对齐历史 daily_results* 命名；jsonl 保持紧凑)。
+    deduped by ``(account, trade_id)`` across the whole trail. When
+    ``results_dir`` is given, the day's ``YYYY-MM-DD_trade_log.csv`` is rebuilt
+    from that trail, filtered to this profile's own rows (the trail is shared by
+    every profile) (CSV 用带短横的 UTC 日期，对齐历史 daily_results* 命名；
+    jsonl 保持紧凑)。
 
     Returns a small summary dict. Any failure is swallowed into it (logged as
     a warning) so this can never disturb the trading loop.
@@ -2019,32 +2132,38 @@ def audit_owned_closed_trades(
                 f"classifying from SL/TP order state only"
             )
 
-        # ── dedup: trade_ids already written in the lookback window ──
+        # ── dedup: (account, trade_id) already written anywhere in the trail ──
+        # Scan EVERY exit_audit_*.jsonl, not just the last few days. TradesList
+        # keeps the most recent `count` closes, so a trade lingers in that list
+        # long after it dropped out of a short window — a narrow window then
+        # re-appends it under a later day's file, which is how one close ended
+        # up duplicated ~5× across day files. Identity of a close is
+        # (account, trade_id): trade_id alone is unique only within an account.
         now = datetime.now(timezone.utc)
         seen: set = set()
-        for i in range(lookback_days + 1):
-            day_file = logs_dir / f"exit_audit_{(now - timedelta(days=i)).strftime('%Y%m%d')}.jsonl"
-            if not day_file.exists():
-                continue
+        for trail in sorted(logs_dir.glob("exit_audit_*.jsonl")):
             try:
-                with open(day_file, encoding="utf-8") as f:
+                with open(trail, encoding="utf-8") as f:
                     for line in f:
                         line = line.strip()
                         if not line:
                             continue
                         try:
-                            seen.add(str(json.loads(line).get("trade_id", "")))
+                            rec = json.loads(line)
                         except Exception:
                             continue
+                        seen.add(
+                            (str(rec.get("account", "")), str(rec.get("trade_id", "")))
+                        )
             except Exception:
                 continue
-        seen.discard("")
+        seen.discard(("", ""))
 
         new_records = []
         for t in owned:
             tid = str(t.get("id") or "")
             inst = t.get("instrument", "")
-            if not tid or not inst or tid in seen:
+            if not tid or not inst or (str(oanda_account_id), tid) in seen:
                 continue
             closing_ids = [str(x) for x in (t.get("closingTransactionIDs") or [])]
             reasons = {tx_map[c].get("reason") for c in closing_ids if c in tx_map}
@@ -2094,6 +2213,9 @@ def audit_owned_closed_trades(
                 summary[key] += 1
 
         # ── daily ledger CSV, rebuilt from the trail (idempotent) ──
+        # logs/ is shared by every profile, so this CSV must be filtered down to
+        # THIS profile's rows — otherwise each profile dir ends up holding all
+        # four profiles' closes (the cross-pollution bug).
         if results_dir is not None:
             try:
                 results_dir = Path(results_dir)
@@ -2105,15 +2227,23 @@ def audit_owned_closed_trades(
                     "open_time", "close_time", "account", "profile",
                 ]
                 day_records = []
+                csv_seen: set = set()
                 with open(day_path, encoding="utf-8") as f:
                     for line in f:
                         line = line.strip()
                         if not line:
                             continue
                         try:
-                            day_records.append(json.loads(line))
+                            rec = json.loads(line)
                         except Exception:
                             continue
+                        if profile_name and str(rec.get("profile", "")) != profile_name:
+                            continue
+                        key = (str(rec.get("account", "")), str(rec.get("trade_id", "")))
+                        if key in csv_seen:
+                            continue
+                        csv_seen.add(key)
+                        day_records.append(rec)
                 csv_path = results_dir / f"{csv_day}_trade_log.csv"
                 with open(csv_path, "w", newline="", encoding="utf-8") as f:
                     writer = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")

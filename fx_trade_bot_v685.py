@@ -2895,7 +2895,13 @@ def main():
         dry_run=DRY_RUN_MODE,
         json_log=json_log,
     )
-    dyn_mgr.update_all(pair_data, close_wrap)
+    # MC quantile bands per pair feed the optional scale-out (SCALE_OUT_ENABLED).
+    mc_quantiles_by_pair = {
+        _p: (rec.get("distribution") or {}).get("quantiles")
+        for _p, rec in mc_cache.items()
+        if isinstance(rec, dict)
+    }
+    dyn_mgr.update_all(pair_data, close_wrap, mc_quantiles_by_pair)
 
     # Step 6 — Scan Open Positions (OWNERSHIP-AWARE via OANDA tags)
     open_pos_by_oanda, owned_trade_by_oanda, open_pos_count = {}, {}, 0
@@ -3262,7 +3268,8 @@ def main():
 
             if owned_trade is not None:
                 # 硬抗：持仓期不再自动上移 SL / 外扩 TP（Owner 2026-11-18）。
-                # 仍 continue —— 已持仓的 pair 不参与本轮再入场评估。
+                # 已持仓的 pair 继续参与本轮评估：同向信号在下方走 PYRAMID/SKIP-DUPLICATE；
+                # 反向信号走 DIRECTION-FLIP 平仓 + 同周期反手开仓（见本循环后段）。
                 if REVISE_OWNED_POSITION:
                     _revise_owned_position(
                         pair,
@@ -3276,7 +3283,6 @@ def main():
                         _profit_pips,
                         atr_val,
                     )
-                continue
 
         # ─── MIN_STRENGTH_GAP gate ───
         if abs(gap) < MIN_STRENGTH_GAP:
@@ -3416,18 +3422,20 @@ def main():
                 ):
                     open_pos_by_oanda[oanda] = False
                     owned_trade_by_oanda[oanda] = None
+                    owned_trade = None
                     open_pos_count = max(0, open_pos_count - 1)
                     trade_lines[pair] = (
                         f"📤 {pair} closed on opposite signal\n└─ {close_detail}"
                     )
                     log.info(
-                        f"✅ {pair}: owned position closed on opposite signal — same-cycle re-entry skipped"
+                        f"✅ {pair}: owned position closed on opposite signal — "
+                        f"proceeding to same-cycle reverse re-entry"
                     )
                 else:
                     log.error(
                         f"❌ {pair}: opposite-signal close failed — keeping existing position"
                     )
-                continue
+                    continue
 
             # ─── 补仓 / 金字塔加仓（pyramiding · averaging-down）────────────────
             # 同向已有持仓时，不再一律 SKIP DUPLICATE；若满足补仓条件（仓位 < 标准仓、
@@ -3435,7 +3443,7 @@ def main():
             # 补仓 size = next_prob_rung_up(current_units) - current_units。
             # 补仓单复用已有持仓的 SL/TP（整仓统一退出），开仓条件已在上方全部通过。
             _pyramid_done = False
-            if PYRAMID_ENABLED:
+            if PYRAMID_ENABLED and owned_trade is not None:
                 _owned_dir = str(owned_trade.get("direction", "")).upper()
                 _sig_dir = direction.upper()
                 _same_dir = (_owned_dir in ("LONG", "BUY") and _sig_dir == "BUY") or (
@@ -3523,8 +3531,12 @@ def main():
                 if _pyramid_done:
                     continue
                 # 不满足补仓条件 → SKIP DUPLICATE
-            log.info(f"⏭️ {pair}: owned position already open — SKIP DUPLICATE")
-            continue
+            if owned_trade is not None:
+                log.info(
+                    f"⏭️ {pair}: owned position already open — SKIP DUPLICATE"
+                )
+                continue
+            # 反向信号已平旧仓 → 落到下方同周期反手开仓
 
         dec = 3 if "JPY" in pair else 5
         # ─── Probability-factor sizing / TP ──────────────────────────────────

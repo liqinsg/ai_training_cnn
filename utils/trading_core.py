@@ -475,6 +475,159 @@ def close_position(instrument: str) -> bool:
         return False
 
 
+# --------------------------
+# Partial Position Reduce (scale-out)
+# --------------------------
+# Batch take-profit ("scale-out") keeps ONE open trade and trims it in parts
+# with MARKET / REDUCE_ONLY orders. REDUCE_ONLY never opens or flips a
+# position and leaves the surviving units' SL/TP untouched, so it is the safe
+# primitive for banking profit incrementally instead of a single full TP.
+# This is a scale-OUT primitive only: it reduces size, never the R:R itself.
+
+
+def reduce_position(
+    instrument: str,
+    units: int | None = None,
+    fraction: float | None = None,
+) -> dict | None:
+    """Trim an open position by a partial amount; return the fill transaction.
+
+    Exactly one of ``units`` (absolute unit count to close, > 0) or
+    ``fraction`` (0 < f < 1 of the current position) must be supplied.
+    Sends a single MARKET / REDUCE_ONLY order, so the surviving units keep
+    their existing SL/TP. Returns the ``orderFillTransaction`` dict on a fill,
+    or ``None`` when there is nothing to reduce / the order is rejected.
+    """
+    if (units is None) == (fraction is None):
+        print("[REDUCE] Provide exactly one of units= or fraction=")
+        return None
+
+    position = get_open_position(instrument)
+    if not position:
+        print(f"[REDUCE] No open position for {instrument}")
+        return None
+
+    long_units = int(float(position.get("long", {}).get("units", 0) or 0))
+    short_units = int(float(position.get("short", {}).get("units", 0) or 0))
+
+    if long_units > 0:
+        held = long_units
+        sign = -1  # closing a long sells
+    elif short_units < 0:
+        held = abs(short_units)
+        sign = +1  # closing a short buys
+    else:
+        print(f"[REDUCE] Position {instrument} is already flat")
+        return None
+
+    if fraction is not None:
+        if not (0.0 < fraction < 1.0):
+            print(f"[REDUCE] fraction must be in (0,1), got {fraction}")
+            return None
+        reduce_units = max(1, int(held * fraction))
+    else:
+        reduce_units = int(units)
+
+    if reduce_units <= 0:
+        print(f"[REDUCE] Nothing to reduce (reduce_units={reduce_units})")
+        return None
+    if reduce_units > held:
+        # REDUCE_ONLY would be cancelled by OANDA; clamp rather than fail.
+        print(f"[REDUCE] Clamping {reduce_units} to held {held} for {instrument}")
+        reduce_units = held
+
+    orders_mod = importlib.import_module("oandapyV20.endpoints.orders")
+    payload = {
+        "order": {
+            "type": "MARKET",
+            "instrument": instrument,
+            "units": str(sign * reduce_units),
+            "positionFill": "REDUCE_ONLY",
+        }
+    }
+    try:
+        resp = oanda_client.request(orders_mod.OrderCreate(OANDA_ACCOUNT_ID, payload))
+    except Exception as e:
+        print(f"[REDUCE ERROR] {e}")
+        return None
+
+    if "orderFillTransaction" in resp:
+        fill = resp["orderFillTransaction"]
+        print(
+            f"[REDUCE] Trimmed {instrument} by {reduce_units} units "
+            f"(held {held} → {held - reduce_units}) @ {fill.get('price')}"
+        )
+        return fill
+    if "orderCancelTransaction" in resp:
+        cancel = resp["orderCancelTransaction"]
+        print(f"[REDUCE] Order cancelled {instrument}: {cancel.get('reason')}")
+        return None
+    print(f"[REDUCE] Unexpected response keys: {list(resp.keys())}")
+    return None
+
+
+# --------------------------
+# MC Quantile Scale-Out Targets
+# --------------------------
+# Default scale-out policy: bank half at the ~80th percentile of the MC price
+# distribution, the remainder at the far band (~95th). A SELL mirrors this to
+# the lower tail (20th / 5th). MC snapshots carry quantile keys
+# 0.01/0.05/0.10/0.25/0.50/0.75/0.90/0.95/0.99, so a requested 0.80 is
+# linearly interpolated between 0.75 and 0.90.
+
+SCALE_OUT_HALF_Q = 0.80
+SCALE_OUT_REST_Q = 0.95
+SCALE_OUT_HALF_FRAC = 0.5
+
+
+def _interp_quantile(quantiles: dict, q: float) -> float | None:
+    """Price at quantile ``q`` from a possibly-sparse quantile dict."""
+    if not isinstance(quantiles, dict) or not quantiles:
+        return None
+    points = []
+    for k, v in quantiles.items():
+        try:
+            points.append((float(k), float(v)))
+        except (TypeError, ValueError):
+            continue
+    if not points:
+        return None
+    points.sort()
+    if q <= points[0][0]:
+        return points[0][1]
+    if q >= points[-1][0]:
+        return points[-1][1]
+    for (q0, p0), (q1, p1) in zip(points, points[1:]):
+        if q0 <= q <= q1:
+            if q1 == q0:
+                return p0
+            return p0 + (p1 - p0) * (q - q0) / (q1 - q0)
+    return None
+
+
+def scale_out_targets(quantiles: dict, side: str) -> list[tuple[float, float]]:
+    """MC-quantile scale-out ladder → [(target_price, fraction_to_close), ...].
+
+    BUY targets the upper tail (0.80 → half, 0.95 → remainder); SELL mirrors
+    to the lower tail (0.20 → half, 0.05 → remainder). Missing quantiles are
+    skipped, so callers must tolerate a shorter ladder.
+    """
+    buy = str(side).upper() in ("BUY", "LONG")
+    if buy:
+        bands = ((SCALE_OUT_HALF_Q, SCALE_OUT_HALF_FRAC), (SCALE_OUT_REST_Q, 1.0 - SCALE_OUT_HALF_FRAC))
+    else:
+        bands = (
+            (1.0 - SCALE_OUT_HALF_Q, SCALE_OUT_HALF_FRAC),
+            (1.0 - SCALE_OUT_REST_Q, 1.0 - SCALE_OUT_HALF_FRAC),
+        )
+    ladder = []
+    for q, frac in bands:
+        price = _interp_quantile(quantiles, q)
+        if price is not None:
+            ladder.append((price, frac))
+    return ladder
+
+
 def forex_market_closed():
     now = datetime.now(ZoneInfo("Europe/London"))
     wd = now.weekday()
