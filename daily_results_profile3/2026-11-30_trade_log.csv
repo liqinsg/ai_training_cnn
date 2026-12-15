@@ -1,3 +1,0 @@
-trade_id,instrument,direction,units,entry_price,exit_price,sl_price,tp_price,pips,realized_pl,exit_reason,open_time,close_time,account,profile
-13056,GBP_JPY,short,5000,209.346,208.746,209.617,208.747,60.0,18.6189,TP,2026-11-27T10:00:58.043125911Z,2026-11-30T00:45:49.172024260Z,101-003-39389016-003,profile3
-13067,GBP_JPY,short,2500,208.732,208.132,209.696,208.132,60.0,9.3105,TP,2026-11-30T00:46:11.940577483Z,2026-11-30T13:30:02.722779202Z,101-003-39389016-003,profile3

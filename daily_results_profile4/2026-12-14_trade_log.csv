@@ -1,2 +1,0 @@
-trade_id,instrument,direction,units,entry_price,exit_price,sl_price,tp_price,pips,realized_pl,exit_reason,open_time,close_time,account,profile
-5608,GBP_USD,short,2500,1.30182,1.29575,1.31638,1.29576,60.7,19.4584,TP,2026-11-23T18:01:34.055717090Z,2026-12-03T04:40:35.044404156Z,101-003-39389016-004,profile4

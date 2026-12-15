@@ -1,3 +1,0 @@
-trade_id,instrument,direction,units,entry_price,exit_price,sl_price,tp_price,pips,realized_pl,exit_reason,open_time,close_time,account,profile
-13042,AUD_JPY,short,5000,104.669,106.388,106.388,104.059,-171.9,-54.4648,SL,2026-11-25T10:16:48.076885932Z,2026-11-27T08:12:11.352907233Z,101-003-39389016-003,profile3
-13018,GBP_JPY,short,2500,207.238,209.387,209.386,206.638,-214.9,-34.0253,SL,2026-11-23T18:16:03.617816146Z,2026-11-27T09:49:21.747692914Z,101-003-39389016-003,profile3

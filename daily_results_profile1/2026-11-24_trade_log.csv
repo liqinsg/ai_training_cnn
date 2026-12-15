@@ -1,2 +1,0 @@
-trade_id,instrument,direction,units,entry_price,exit_price,sl_price,tp_price,pips,realized_pl,exit_reason,open_time,close_time,account,profile
-5379,USD_CHF,long,2500,0.84007,0.8357,0.8357,0.84594,-43.7,-17.0169,SL,2026-11-17T21:01:20.057362336Z,2026-11-24T14:35:46.604615037Z,101-003-39389016-001,profile1

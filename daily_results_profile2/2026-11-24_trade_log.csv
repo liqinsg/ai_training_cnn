@@ -1,2 +1,0 @@
-trade_id,instrument,direction,units,entry_price,exit_price,sl_price,tp_price,pips,realized_pl,exit_reason,open_time,close_time,account,profile
-12274,AUD_CHF,short,2500,0.56071,0.55467,0.5679,0.55469,60.4,17.876,TP,2026-11-20T01:01:17.350500775Z,2026-11-24T15:44:17.902308979Z,101-003-39389016-002,profile2
