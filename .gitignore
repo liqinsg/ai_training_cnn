@@ -25,6 +25,10 @@ mc_results/
 *.jsonl
 logs/
 daily_results/
+daily_results_profile1/
+daily_results_profile2/
+daily_results_profile3/
+daily_results_profile4/
 attribution_v2/reports/
 reports/
 
