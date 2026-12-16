@@ -308,7 +308,17 @@ P = config_bot.get_profile(profile_id)
 
 WEIGHTS = P["WEIGHTS"]
 ALLOWED_PAIRS = P["WHITELIST"]
+# 并发持仓上限. 优先级: CLI (暂无暴露) > run.env MAX_OPEN > PROFILE > 代码默认.
 MAX_OPEN = P["MAX_OPEN"]
+_max_open_source = "config profile"
+_env_max_open_raw = os.getenv("MAX_OPEN")
+if _env_max_open_raw is not None and _env_max_open_raw.strip():
+    try:
+        MAX_OPEN = int(float(_env_max_open_raw))
+        _max_open_source = "run.env [MAX_OPEN]"
+    except ValueError:
+        pass
+log.info(f"📐 MAX_OPEN: {MAX_OPEN} (source: {_max_open_source})")
 MAX_ENTRIES_THIS_RUN = P["MAX_ENTRIES_THIS_RUN"]
 MIN_CONVICTION = P["MIN_CONVICTION"]
 # Direction/rank gate. Priority: CLI (none exposed yet) > run.env MIN_GAP > PROFILE.
@@ -1331,6 +1341,52 @@ MAX_SIMULTANEOUS_TRADES = MAX_OPEN  # from unified PROFILE (config_bot.PROFILES)
 TRAILING_TP = cfg_bot("TRAILING_TP", False)
 TRAILING_SL = cfg_bot("TRAILING_SL", False)
 DYNAMIC_TP = cfg_bot("DYNAMIC_TP", False)
+
+# ─── 持仓最大时长 (bars) → TIME_EXPIRY 全平 ───────────────────────────────────
+# 优先级: CLI (无) > run.env [MAX_HOLD_BARS] > config profile > 代码默认 12。
+# 历史值 9999 (≈104 天) 事实关闭该退出; Owner 2026-12-16 裁定降到 384
+# (15m×384 ≈ 96h ≈ 4 天), 让占满的 MAX_OPEN 槽位能被系统性释放 (方案 C2)。
+MAX_HOLD_BARS = cfg_bot("MAX_HOLD_BARS", 12)
+_max_hold_source = "config profile"
+_env_max_hold_raw = os.getenv("MAX_HOLD_BARS")
+if _env_max_hold_raw is not None and _env_max_hold_raw.strip():
+    try:
+        MAX_HOLD_BARS = int(float(_env_max_hold_raw))
+        _max_hold_source = "run.env [MAX_HOLD_BARS]"
+    except ValueError:
+        pass
+log.info(f"⏰ MAX_HOLD_BARS: {MAX_HOLD_BARS} (source: {_max_hold_source})")
+
+
+# ─── 方案 C1 · 跨对轮换 (Evict-Weakest Rotation) ──────────────────────────────
+# MAX_OPEN 占满时, 若某新候选的 FINAL 显著高于当前"最弱持仓"(Δ≥ROTATION_DELTA),
+# 平掉最弱仓换入该候选, 让资金流向更强信号 (Owner 2026-12-16 批准)。
+# 保护: 最小持有 ROTATION_MIN_HOLD_BARS / 深亏豁免 ROTATION_DEEP_LOSS_ATR / 每轮最多 1 次。
+# 参数优先级: (无 CLI) > run.env > config profile > 代码默认。
+def _rot_val(name, default, cast):
+    _v = cfg_bot(name, default)
+    _raw = os.getenv(name)
+    if _raw is not None and str(_raw).strip():
+        try:
+            _v = cast(_raw)
+        except (TypeError, ValueError):
+            pass
+    return _v
+
+
+ROTATION_ENABLED = str(_rot_val("ROTATION_ENABLED", "1", str)).strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+ROTATION_DELTA = _rot_val("ROTATION_DELTA", 25.0, float)
+ROTATION_MIN_HOLD_BARS = _rot_val("ROTATION_MIN_HOLD_BARS", 8, int)
+ROTATION_DEEP_LOSS_ATR = _rot_val("ROTATION_DEEP_LOSS_ATR", 1.5, float)
+log.info(
+    f"🔁 ROTATION: enabled={ROTATION_ENABLED} delta={ROTATION_DELTA} "
+    f"min_hold={ROTATION_MIN_HOLD_BARS}bars deep_loss_atr={ROTATION_DEEP_LOSS_ATR}"
+)
 
 # ─── 持仓期自动改写 SL/TP（_revise_owned_position）总开关 ─────────────────────
 # 该路径在浮盈 ≥15p 时把 SL 上移（结构位，上限夹到保本 entry±1pip），并把 TP 外扩到
@@ -2450,7 +2506,7 @@ def main():
             cfg_bot("BE_TRIGGER_ATR_MULT", 1.5),
             cfg_bot("TRAIL_TRIGGER_ATR_MULT", 2.5),
             cfg_bot("TRAIL_ATR_MULT", 1.5),
-            cfg_bot("MAX_HOLD_BARS", 12),
+            MAX_HOLD_BARS,
             dynamic_tp=DYNAMIC_TP,
             tp_raise_thresh_pips=TP_RAISE_THRESHOLD_PIPS,
             telegram_send=send_telegram_message,
@@ -2911,7 +2967,7 @@ def main():
         cfg_bot("BE_TRIGGER_ATR_MULT", 1.5),
         cfg_bot("TRAIL_TRIGGER_ATR_MULT", 2.5),
         cfg_bot("TRAIL_ATR_MULT", 1.5),
-        cfg_bot("MAX_HOLD_BARS", 12),
+        MAX_HOLD_BARS,
         dynamic_tp=DYNAMIC_TP,
         tp_raise_thresh_pips=TP_RAISE_THRESHOLD_PIPS,
         telegram_send=send_telegram_message,
@@ -3174,6 +3230,7 @@ def main():
     )
     all_candidates = []
     _prob_audit = {}  # pair -> probability sizing audit line
+    held_scores = {}  # oanda -> owned-position rotation snapshot (方案 C1)
 
     # Probability sizing uses the fused MC cache where available, otherwise raw D.
     prob_index = _load_prob_index_once(mc_cache)
@@ -3307,6 +3364,23 @@ def main():
                         atr_val,
                     )
 
+        # ── 方案 C1: 采集持仓快照 (在 gap/confluence/PASS 门控之前, 覆盖"信号衰减"弱仓) ──
+        # 关键: 已持仓 pair 若 gap 塌陷 (abs(gap)<MIN_STRENGTH_GAP) 会在此后 continue 而不参与评分,
+        # 但它们恰恰是最该被换出的弱仓 → 先在门控前落快照 (final 占位 0.0), 评分成功后于下方细化。
+        if owned_trade is not None:
+            held_scores[oanda] = {
+                "pair": pair,
+                "final": 0.0,  # 未评分前视为最弱; 若成功评分则用真实 FINAL 覆盖
+                "pass": False,
+                "dir": str(owned_trade.get("direction", "")).upper(),
+                "units": int(float(owned_trade.get("units", 0) or 0)),
+                "entry": float(owned_trade.get("price") or 0.0),
+                "atr": float(atr_val or 0.0),
+                "pip": float(pip_cache.get(pair, 0.0) or 0.0),
+                "open_time": owned_trade.get("open_time"),
+                "last_price": float(current),
+            }
+
         # ─── MIN_STRENGTH_GAP gate ───
         if abs(gap) < MIN_STRENGTH_GAP:
             log.info(f"⏭️ {pair}: gap={abs(gap):.2f} < MIN={MIN_STRENGTH_GAP} — SKIP")
@@ -3382,6 +3456,13 @@ def main():
                 f"| M_raw={w['M_RAW']:.1f} RG_factor={w['RG']:.2f} → M={w['M']:.1f} "
                 f"| regime={_regime_str or '?'}"
             )
+
+        # ── 方案 C1: 若本仓当轮成功评分, 用真实 FINAL 细化上面落下的持仓快照 ──
+        if owned_trade is not None and direction and w:
+            _hs = held_scores.get(oanda)
+            if _hs is not None:
+                _hs["final"] = float(w["FINAL"])
+                _hs["pass"] = bool(w["PASS"])
 
         if not (direction and w and w["PASS"]):
             if w and not w["PASS"]:
@@ -3852,6 +3933,72 @@ def main():
             f"⚔️  After conflict resolution: {len(all_candidates)}/{before} remain "
             f"({before - len(all_candidates)} skipped)"
         )
+
+    # ─── 方案 C1 · 跨对轮换 (Evict-Weakest Rotation) ────────────────────────────
+    # MAX_OPEN 占满时, 若存在一个未持仓候选的 FINAL 比当前"最弱持仓"高出
+    # ≥ ROTATION_DELTA, 则平掉最弱仓 (reason=REBALANCE) 释放槽位, 让本轮执行循环
+    # 把空出的槽位补给更强信号 (每轮最多换 1 个)。MAX_OPEN 不变。
+    # 保护: 最小持有 ROTATION_MIN_HOLD_BARS / 深亏豁免 (浮亏 > ROTATION_DEEP_LOSS_ATR×ATR)。
+    # REBALANCE 不写冷却 (冷却仅 TAKE_PROFIT 触发), 因此被换出的 pair 可正常再入场。
+    if ROTATION_ENABLED and open_pos_count >= MAX_OPEN and held_scores:
+        _bar_hours = {"15m": 0.25, "1H": 1.0, "H4": 4.0}.get(TIMEFRAME, 0.25)
+        _now = datetime.now(timezone.utc)
+
+        # 未持仓候选 (排除已持仓, 否则换仓无意义)
+        _fresh = [c for c in all_candidates if not open_pos_by_oanda.get(c[3], False)]
+        if _fresh:
+            _best = max(_fresh, key=lambda c: c[1])  # c[1] == FINAL
+            _best_final, _best_pair = float(_best[1]), _best[2]
+
+            # 选最弱持仓 (当轮 FINAL 最低)
+            _weak_oanda, _weak = min(held_scores.items(), key=lambda kv: kv[1]["final"])
+            _weak_final = float(_weak["final"])
+
+            if _best_final >= _weak_final + ROTATION_DELTA:
+                # 最小持有时间保护
+                _bars_held = 0.0
+                _ot = _weak.get("open_time") or ""
+                if _ot:
+                    try:
+                        _ot_dt = datetime.fromisoformat(str(_ot).replace("Z", "+00:00"))
+                        _bars_held = (_now - _ot_dt).total_seconds() / 3600.0 / _bar_hours
+                    except (TypeError, ValueError):
+                        _bars_held = 0.0
+
+                # 深亏豁免: 浮亏已超过 ROTATION_DEEP_LOSS_ATR × ATR → 不平, 避免割在地板
+                _entry, _last = float(_weak.get("entry") or 0.0), float(_weak.get("last_price") or 0.0)
+                _atr = float(_weak.get("atr") or 0.0)
+                _adverse = _entry - _last if _weak["dir"] == "BUY" else _last - _entry
+                _deep_loss = _atr > 0 and _adverse > ROTATION_DEEP_LOSS_ATR * _atr
+
+                if _bars_held < ROTATION_MIN_HOLD_BARS:
+                    log.info(
+                        f"🔁 ROTATION HOLD {_weak['pair']} ({_weak_oanda}): "
+                        f"held {_bars_held:.1f} < min {ROTATION_MIN_HOLD_BARS} bars — KEEP"
+                    )
+                elif _deep_loss:
+                    log.info(
+                        f"🔁 ROTATION SKIP {_weak['pair']} ({_weak_oanda}): deep loss "
+                        f"(adverse {_adverse:.5f} > {ROTATION_DEEP_LOSS_ATR}×ATR {_atr:.5f}) — EXEMPT"
+                    )
+                else:
+                    _detail = (
+                        f"rotation: {_weak['pair']} FINAL={_weak_final:.1f} → "
+                        f"{_best_pair} FINAL={_best_final:.1f} (Δ={_best_final - _weak_final:.1f})"
+                    )
+                    log.info(f"🔁 ROTATION EVICT {_weak['pair']} ({_weak_oanda}): {_detail}")
+                    try:
+                        if close_wrap(_weak_oanda, reason_code="REBALANCE", detail_msg=_detail):
+                            open_pos_by_oanda[_weak_oanda] = False
+                            open_pos_count = max(0, open_pos_count - 1)
+                            # 剔除被换出 pair 的候选, 防止空出的槽位本轮又被自己重新占回
+                            all_candidates = [c for c in all_candidates if c[3] != _weak_oanda]
+                            log.info(
+                                f"🔁 ROTATION FREED slot: open_pos_count → {open_pos_count} "
+                                f"(candidate {_best_pair} may open this run)"
+                            )
+                    except Exception as _re:
+                        log.error(f"❌ ROTATION close failed {_weak_oanda}: {_re}")
 
     # Execute Top Candidates
     _cap = MAX_ENTRIES or MAX_OPEN

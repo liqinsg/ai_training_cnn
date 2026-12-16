@@ -573,6 +573,7 @@ def has_open_trade_with_tags(
                 "direction": direction,
                 "units": trade.get("currentUnits", "0"),
                 "price": trade.get("price", ""),
+                "open_time": trade.get("openTime", ""),
                 "tags": list(trade.get("tags") or []),
                 "client_ext": trade_ce,
                 "sl": (
