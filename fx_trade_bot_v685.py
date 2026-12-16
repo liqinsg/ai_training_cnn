@@ -311,7 +311,17 @@ ALLOWED_PAIRS = P["WHITELIST"]
 MAX_OPEN = P["MAX_OPEN"]
 MAX_ENTRIES_THIS_RUN = P["MAX_ENTRIES_THIS_RUN"]
 MIN_CONVICTION = P["MIN_CONVICTION"]
+# Direction/rank gate. Priority: CLI (none exposed yet) > run.env MIN_GAP > PROFILE.
 MIN_GAP = P["MIN_GAP"]
+_min_gap_source = "config profile"
+_env_min_gap_raw = os.getenv("MIN_GAP")
+if _env_min_gap_raw is not None and _env_min_gap_raw.strip():
+    try:
+        MIN_GAP = float(_env_min_gap_raw)
+        _min_gap_source = "run.env [MIN_GAP]"
+    except ValueError:
+        pass
+log.info(f"📐 MIN_GAP: {MIN_GAP} (source: {_min_gap_source})")
 D_GATE_ENABLED = P["D_GATE_ENABLED"]
 D_GATE_BUFFER_PCT = P["D_GATE_BUFFER_PCT"]
 D_GATE_SHADOW = P["D_GATE_SHADOW"]
@@ -1560,8 +1570,21 @@ if DRY_RUN_MODE:
         "ALL read-only calls (positions, prices, candles, account info) "
         "still execute normally."
     )
-# CLI -p/--max-entries overrides the unified PROFILE's MAX_ENTRIES_THIS_RUN.
-MAX_ENTRIES = args.max_entries if args.max_entries is not None else MAX_ENTRIES_THIS_RUN
+# Entry cap per cycle. Priority: CLI -m/--max-entries > run.env MAX_ENTRIES >
+# unified PROFILE's MAX_ENTRIES_THIS_RUN. (0/falsey → unlimited within MAX_OPEN.)
+MAX_ENTRIES = MAX_ENTRIES_THIS_RUN
+_max_entries_source = "config profile [MAX_ENTRIES_THIS_RUN]"
+_env_max_entries_raw = os.getenv("MAX_ENTRIES")
+if _env_max_entries_raw is not None and _env_max_entries_raw.strip():
+    try:
+        MAX_ENTRIES = int(_env_max_entries_raw)
+        _max_entries_source = "run.env [MAX_ENTRIES]"
+    except ValueError:
+        pass
+if args.max_entries is not None:
+    MAX_ENTRIES = args.max_entries
+    _max_entries_source = "CLI -m/--max-entries"
+log.info(f"🔢 MAX_ENTRIES: {MAX_ENTRIES} (source: {_max_entries_source})")
 OANDA_GRANULARITY_MAP = {"15m": "M15", "1H": "H1", "H4": "H4", "D": "D"}
 OANDA_GRANULARITY = OANDA_GRANULARITY_MAP.get(TIMEFRAME, "H4")
 
