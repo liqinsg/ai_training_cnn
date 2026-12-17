@@ -489,14 +489,17 @@ def reduce_position(
     instrument: str,
     units: int | None = None,
     fraction: float | None = None,
+    min_lot: int = 1,
 ) -> dict | None:
     """Trim an open position by a partial amount; return the fill transaction.
 
     Exactly one of ``units`` (absolute unit count to close, > 0) or
     ``fraction`` (0 < f < 1 of the current position) must be supplied.
     Sends a single MARKET / REDUCE_ONLY order, so the surviving units keep
-    their existing SL/TP. Returns the ``orderFillTransaction`` dict on a fill,
-    or ``None`` when there is nothing to reduce / the order is rejected.
+    their existing SL/TP. ``min_lot`` is a residual floor: the trim never takes
+    the position below it, so a scale-out always keeps a surviving position.
+    Returns the ``orderFillTransaction`` dict on a fill, or ``None`` when there
+    is nothing to reduce / the order is rejected.
     """
     if (units is None) == (fraction is None):
         print("[REDUCE] Provide exactly one of units= or fraction=")
@@ -531,10 +534,15 @@ def reduce_position(
     if reduce_units <= 0:
         print(f"[REDUCE] Nothing to reduce (reduce_units={reduce_units})")
         return None
-    if reduce_units > held:
+    # Residual floor: never trim the position below ``min_lot`` (keep a survivor).
+    room = held - max(0, min_lot)
+    if room <= 0:
+        print(f"[REDUCE] {instrument} at floor (held={held} ≤ min_lot={min_lot})")
+        return None
+    if reduce_units > room:
         # REDUCE_ONLY would be cancelled by OANDA; clamp rather than fail.
-        print(f"[REDUCE] Clamping {reduce_units} to held {held} for {instrument}")
-        reduce_units = held
+        print(f"[REDUCE] Clamping {reduce_units} to {room} (keep ≥ {min_lot}u) for {instrument}")
+        reduce_units = room
 
     orders_mod = importlib.import_module("oandapyV20.endpoints.orders")
     payload = {
@@ -567,14 +575,43 @@ def reduce_position(
 
 
 # --------------------------
-# MC Quantile Scale-Out Targets
+# Entry-Anchored Scale-Out Targets
 # --------------------------
-# Default scale-out policy: bank half at the ~80th percentile of the MC price
-# distribution, the remainder at the far band (~95th). A SELL mirrors this to
-# the lower tail (20th / 5th). MC snapshots carry quantile keys
-# 0.01/0.05/0.10/0.25/0.50/0.75/0.90/0.95/0.99, so a requested 0.80 is
-# linearly interpolated between 0.75 and 0.90.
+# The ladder is anchored to the ENTRY price and scaled by the frozen initial
+# TP distance (tp0): rung k sits at entry ± k·tp0·pip for k = 1,2,3, so every
+# rung is on the profit side by construction. The prior MC-quantile bands were
+# absolute prices measured from a 00:00 UTC snapshot — a different frame from
+# SL/TP — and drifted with the day, so they are no longer used (legacy kept
+# below for traceability).
 
+SCALE_OUT_LADDER_K = (1, 2, 3)
+SCALE_OUT_FRACTIONS = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+
+
+def scale_out_targets(
+    entry: float, tp0_pips: float, side: str, pip: float
+) -> list[tuple[float, float]]:
+    """Entry-anchored scale-out ladder → [(target_price, fraction_to_close), ...].
+
+    Targets are frozen at ``entry`` as multiples of the initial TP distance
+    (``tp0_pips``): rung k = ``entry ± k·tp0_pips·pip`` for k = 1,2,3, each
+    closing 1/3. BUY ladders up, SELL ladders down. Returns an empty ladder
+    when ``tp0_pips`` / ``pip`` are not positive, so callers must tolerate an
+    empty result.
+    """
+    if tp0_pips is None or pip is None or tp0_pips <= 0 or pip <= 0:
+        return []
+    sign = 1.0 if str(side).upper() in ("BUY", "LONG") else -1.0
+    return [
+        (entry + sign * k * tp0_pips * pip, frac)
+        for k, frac in zip(SCALE_OUT_LADDER_K, SCALE_OUT_FRACTIONS)
+    ]
+
+
+# --------------------------
+# Legacy MC-quantile helpers (superseded by the entry-anchored ladder above;
+# retained for traceability of the prior approach — not used in pricing).
+# --------------------------
 SCALE_OUT_HALF_Q = 0.80
 SCALE_OUT_REST_Q = 0.95
 SCALE_OUT_HALF_FRAC = 0.5
@@ -603,29 +640,6 @@ def _interp_quantile(quantiles: dict, q: float) -> float | None:
                 return p0
             return p0 + (p1 - p0) * (q - q0) / (q1 - q0)
     return None
-
-
-def scale_out_targets(quantiles: dict, side: str) -> list[tuple[float, float]]:
-    """MC-quantile scale-out ladder → [(target_price, fraction_to_close), ...].
-
-    BUY targets the upper tail (0.80 → half, 0.95 → remainder); SELL mirrors
-    to the lower tail (0.20 → half, 0.05 → remainder). Missing quantiles are
-    skipped, so callers must tolerate a shorter ladder.
-    """
-    buy = str(side).upper() in ("BUY", "LONG")
-    if buy:
-        bands = ((SCALE_OUT_HALF_Q, SCALE_OUT_HALF_FRAC), (SCALE_OUT_REST_Q, 1.0 - SCALE_OUT_HALF_FRAC))
-    else:
-        bands = (
-            (1.0 - SCALE_OUT_HALF_Q, SCALE_OUT_HALF_FRAC),
-            (1.0 - SCALE_OUT_REST_Q, 1.0 - SCALE_OUT_HALF_FRAC),
-        )
-    ladder = []
-    for q, frac in bands:
-        price = _interp_quantile(quantiles, q)
-        if price is not None:
-            ladder.append((price, frac))
-    return ladder
 
 
 def forex_market_closed():

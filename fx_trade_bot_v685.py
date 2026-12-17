@@ -2512,6 +2512,7 @@ def main():
             telegram_send=send_telegram_message,
             dry_run=DRY_RUN_MODE,
             json_log=json_log,
+            scale_out_min_lot=PROB_ZONE_CFG.get("MIN_LOT", 1),
             **(
                 {} if _opt("EARLY_EXIT_PARITY", True) else {"enabled": TRAILING_SL}
             ),  # [OPT-7]
@@ -2973,14 +2974,9 @@ def main():
         telegram_send=send_telegram_message,
         dry_run=DRY_RUN_MODE,
         json_log=json_log,
+        scale_out_min_lot=PROB_ZONE_CFG.get("MIN_LOT", 1),
     )
-    # MC quantile bands per pair feed the optional scale-out (SCALE_OUT_ENABLED).
-    mc_quantiles_by_pair = {
-        _p: (rec.get("distribution") or {}).get("quantiles")
-        for _p, rec in mc_cache.items()
-        if isinstance(rec, dict)
-    }
-    dyn_mgr.update_all(pair_data, close_wrap, mc_quantiles_by_pair)
+    dyn_mgr.update_all(pair_data, close_wrap)
 
     # Step 6 — Scan Open Positions (OWNERSHIP-AWARE via OANDA tags)
     open_pos_by_oanda, owned_trade_by_oanda, open_pos_count = {}, {}, 0
@@ -4028,7 +4024,7 @@ def main():
         sl_price,
         tp_price,
         dec,
-        _,
+        tp0_pips,
         size_units,
     ) in all_candidates:
         if open_pos_by_oanda.get(oanda, False):
@@ -4084,6 +4080,10 @@ def main():
                 client_ext={
                     "id": f"{OWNER_CLIENT_EXT_ID}_{oanda}",
                     "tag": OWNER_CLIENT_EXT_TAG,
+                    # SO_TP0 freezes the entry TP distance (pips) on the trade
+                    # so the scale-out ladder stays anchored to entry even
+                    # across bot restarts (server-first; read by DynamicPositionManager).
+                    "comment": f"SO_TP0={tp0_pips:.0f}",
                 },
             )
             status = resp.get("status", "UNKNOWN")

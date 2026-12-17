@@ -1,5 +1,6 @@
 # fx_trade_bot_utils_v1.py
 import csv
+import fcntl
 import json
 import os
 import time
@@ -33,11 +34,13 @@ logger = get_logger("fx_trade_bot_utils")
 # ============================================================================
 # SCALE-OUT (batch take-profit) — one trade, trimmed in parts
 # ============================================================================
-# Gated OFF by default. When SCALE_OUT_ENABLED=1 and the caller supplies MC
-# quantiles, DynamicPositionManager trims an open trade at the MC q80 band
-# (bank half) and at the q95 band (bank the remainder) with REDUCE_ONLY MARKET
-# orders, so the surviving units keep their SL/TP. This changes the SIZE taken
-# off the table, never the R:R itself.
+# Gated OFF by default. When SCALE_OUT_ENABLED=1, DynamicPositionManager trims
+# an open trade in parts along an ENTRY-ANCHORED ladder (entry ± k·tp0·pip for
+# k=1,2,3, each 1/3) with REDUCE_ONLY MARKET orders, so the surviving units
+# keep their SL/TP. At most one rung fires per evaluation cycle (progression:
+# rung k needs rung k-1 already fired), and the position NEVER goes to zero —
+# a residual floor of ``min_lot`` units is always kept. This changes the SIZE
+# taken off the table, never the R:R itself.
 _SCALE_OUT_ENABLED = os.getenv("SCALE_OUT_ENABLED", "0").strip().lower() in (
     "1",
     "true",
@@ -49,6 +52,28 @@ _SCALE_OUT_STATE_DIR = Path(__file__).resolve().parent / "logs"
 
 def _scale_out_state_path(account_id: str) -> Path:
     return _SCALE_OUT_STATE_DIR / f"scale_out_state_{account_id}.json"
+
+
+def _parse_so_tp0(blob) -> float | None:
+    """Extract the frozen ``SO_TP0=<pips>`` value from clientExtensions text.
+
+    The entry TP distance is stamped onto the order (clientExtensions) so the
+    ladder stays anchored to entry across process restarts. Returns ``None``
+    when the token is absent or not a positive number.
+    """
+    if not blob:
+        return None
+    for token in str(blob).replace(",", ";").replace("|", ";").split(";"):
+        token = token.strip().upper()
+        if not token.startswith("SO_TP0"):
+            continue
+        _, _, raw = token.partition("=")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return val if val > 0 else None
+    return None
 
 
 def _load_scale_out_state(account_id: str) -> dict:
@@ -70,8 +95,19 @@ def _save_scale_out_state(account_id: str, state: dict) -> None:
     path = _scale_out_state_path(account_id)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w") as f:
-            json.dump(state, f, indent=2, sort_keys=True)
+        # F7: the state file is per ACCOUNT, so two cron processes on the same
+        # account could clobber each other. Serialise writers with an exclusive
+        # flock and publish atomically (tmp + os.replace) so a reader never
+        # sees a half-written file.
+        with open(path.with_suffix(path.suffix + ".lock"), "w") as _lk:
+            fcntl.flock(_lk, fcntl.LOCK_EX)
+            try:
+                tmp = path.with_suffix(path.suffix + ".tmp")
+                with open(tmp, "w") as f:
+                    json.dump(state, f, indent=2, sort_keys=True)
+                os.replace(tmp, path)
+            finally:
+                fcntl.flock(_lk, fcntl.LOCK_UN)
     except Exception as e:
         logger.warning(f"⚠️ save scale_out state FAILED ({path.name}): {e}")
 
@@ -1255,6 +1291,7 @@ class DynamicPositionManager:
         dry_run: bool = False,
         json_log=None,
         enabled: bool = False,
+        scale_out_min_lot: int = 1,
     ):
         self.api = api
         self.account_id = account_id
@@ -1269,6 +1306,9 @@ class DynamicPositionManager:
         self.dry_run = dry_run
         self.json_log = json_log
         self.enabled = enabled
+        # Residual floor for scale-out trims (never zero out a position). The
+        # Bot passes its MIN_LOT (LIVE=1 / DEMO=1000); default keeps 1 unit.
+        self.scale_out_min_lot = max(0, int(scale_out_min_lot or 0))
 
     def _get_open_trades(self, instrument: str):
         try:
@@ -1360,16 +1400,16 @@ class DynamicPositionManager:
             logger.error(f"   ❌ SL update failed: {e}")
             return False
 
-    def update_all(
-        self, pair_data: dict, close_position_fn=None, mc_quantiles_by_pair=None
-    ):
+    def update_all(self, pair_data: dict, close_position_fn=None):
         BAR_HOURS = {"15m": 0.25, "1H": 1, "H4": 4, "D": 24}
         bar_hours = BAR_HOURS.get(self.timeframe, 4)
 
         # ── Scale-out setup (OFF unless SCALE_OUT_ENABLED=1) ──
+        # The ladder is now built from the trade's frozen entry-anchored tp0
+        # (clientExtensions / local state), not from MC quantile snapshots.
         reduce_position_fn = None
         scale_out_targets_fn = None
-        if _SCALE_OUT_ENABLED and mc_quantiles_by_pair:
+        if _SCALE_OUT_ENABLED:
             try:
                 from utils.trading_core import (
                     reduce_position as reduce_position_fn,
@@ -1446,45 +1486,87 @@ class DynamicPositionManager:
                             close_position_fn(instrument)
                     continue
 
-                # ── Scale-out: bank parts at the MC q80 / q95 bands ──
+                # ── Scale-out: bank parts on the entry-anchored TP ladder ──
+                # tp0 (the entry TP distance, pips) is frozen the first time
+                # the trade is seen — from the order's SO_TP0 stamp, else from
+                # the live TP order — and persisted in state so it survives a
+                # restart. At most ONE rung fires per cycle (D3); rung k>1 needs
+                # rung k-1 already fired; the position never drops below the
+                # min-lot floor (D5).
                 if _scale_out_on and not self.dry_run:
-                    _qs = mc_quantiles_by_pair.get(pair)
-                    _ladder = scale_out_targets_fn(_qs, side) if _qs else []
-                    if _ladder:
-                        _key = f"{instrument}|{tid}"
-                        scale_out_seen.add(_key)
-                        _entry = scale_out_state.setdefault(
-                            _key, {"orig": abs(units), "fired": []}
+                    _key = f"{instrument}|{tid}"
+                    _entry = scale_out_state.get(_key)
+                    if _entry is None:
+                        _ce = trade.get("clientExtensions") or {}
+                        _tp0 = _parse_so_tp0(_ce.get("comment")) or _parse_so_tp0(
+                            _ce.get("tag")
                         )
-                        _orig = int(_entry.get("orig") or abs(units))
+                        if _tp0 is None and current_tp is not None:
+                            _tp0 = abs(float(current_tp) - entry) / pip
+                        if _tp0 and _tp0 > 0:
+                            _entry = {
+                                "orig": abs(units),
+                                "side": side,
+                                "tp0_pips": float(_tp0),
+                                "entry": float(entry),
+                                "fired": [],
+                                "floor": int(self.scale_out_min_lot),
+                            }
+                            scale_out_state[_key] = _entry
+                            scale_out_dirty = True
+                            logger.info(
+                                f"🪜 SCALE-OUT {pair} #{tid}: ladder armed "
+                                f"entry={entry:.{decimals}f} tp0={_tp0:.0f}p "
+                                f"floor={self.scale_out_min_lot}u"
+                            )
+                    if _entry:
+                        scale_out_seen.add(_key)
+                        _so_entry = float(_entry.get("entry") or entry)
+                        _tp0_pips = float(_entry.get("tp0_pips") or 0)
+                        _ladder = scale_out_targets_fn(
+                            _so_entry, _tp0_pips, side, pip
+                        )
                         _fired = set(_entry.get("fired") or [])
-                        _remaining = abs(units)
-                        _full_closed = False
+                        _held = abs(units)
+                        _floor = max(0, int(_entry.get("floor") or self.scale_out_min_lot))
+                        _orig = int(_entry.get("orig") or _held)
                         for _idx, (_target, _frac) in enumerate(_ladder):
                             if _idx in _fired:
                                 continue
+                            # Progression guard: rung k>1 requires rung k-1 fired.
+                            if _idx > 0 and (_idx - 1) not in _fired:
+                                break
                             _crossed = (
                                 current_price >= _target
                                 if side == "long"
                                 else current_price <= _target
                             )
+                            # Ladder is monotonic, so nothing higher is crossed
+                            # before this rung — stop on the first miss.
                             if not _crossed:
-                                continue
-                            _want = max(1, min(int(round(_orig * _frac)), _remaining))
+                                break
+                            _want = int(round(_orig * _frac))
+                            _room = _held - _floor
+                            _want = max(0, min(_want, _room))
+                            if _want <= 0:
+                                logger.info(
+                                    f"🪜 SCALE-OUT {pair} #{tid}: at floor "
+                                    f"(held={_held}u ≤ floor={_floor}u) — band{_idx} skipped"
+                                )
+                                break
                             logger.info(
                                 f"🪜 SCALE-OUT {pair} #{tid}: price={current_price:.{decimals}f} "
                                 f"crosses band{_idx}={_target:.{decimals}f} → reduce "
-                                f"{_frac * 100:.0f}% ({_want}u of {_remaining}u left)"
+                                f"{_frac * 100:.0f}% ({_want}u of {_held}u left) "
+                                f"src=tp0={_tp0_pips:.0f}p"
                             )
-                            if reduce_position_fn(instrument, units=_want):
+                            if reduce_position_fn(
+                                instrument, units=_want, min_lot=_floor
+                            ):
                                 _fired.add(_idx)
-                                _remaining -= _want
-                                if _remaining <= 0:
-                                    _full_closed = True
-                        _entry["fired"] = sorted(_fired)
-                        scale_out_dirty = True
-                        if _full_closed:
-                            continue
+                                _entry["fired"] = sorted(_fired)
+                                scale_out_dirty = True
+                            break  # at most one rung per cycle (D3)
 
                 tp_updated_this_cycle = False
                 sl_updated_this_cycle = False
