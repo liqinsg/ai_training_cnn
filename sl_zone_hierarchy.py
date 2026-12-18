@@ -6,13 +6,14 @@ logger = logging.getLogger(__name__)
 
 
 def compute_sl_zone(api, oanda_instrument, direction, entry_price, pip_size, cfg_fn):
-    """Hierarchical SL: H4 → H8 → Daily → ATR → Fixed
-    Per-pair floor override (Gemini P0 advice): vol-matched floors instead of
-    a one-size-fits-all 20p for both GBPJPY (120p/d) and USDCHF (50p/d)."""
+    """Hierarchical SL: H4 → H8 → Daily → ATR → Fixed.
+    A hard floor (SL_MIN_DISTANCE_PIPS, 150p all pairs) is enforced on every
+    exit path — SL is reversal insurance, not a tight stop. Per-pair floor
+    overrides may only raise, never lower, this floor."""
     BUFFER_PIPS = cfg_fn("SL_BUFFER_PIPS", 25)
-    MIN_DIST_PIPS = cfg_fn("SL_MIN_DISTANCE_PIPS", 20)
+    MIN_DIST_PIPS = cfg_fn("SL_MIN_DISTANCE_PIPS", 150)
     ATR_MULT = cfg_fn("ATR_SL_MULT", 2.0)
-    FIXED_PIPS = cfg_fn("SL_FALLBACK_FIXED_PIPS", 35)
+    FIXED_PIPS = cfg_fn("SL_FALLBACK_FIXED_PIPS", 150)
 
     PAIR_FLOOR_OVERRIDES = cfg_fn("SL_PAIR_FLOOR_OVERRIDES", {})
     if oanda_instrument in PAIR_FLOOR_OVERRIDES:
@@ -69,6 +70,23 @@ def compute_sl_zone(api, oanda_instrument, direction, entry_price, pip_size, cfg
 
     buffer_amt = BUFFER_PIPS * pip_size
 
+    def _floor_guard(price, label):
+        """Hard SL floor (Owner ruling): SL is reversal insurance, not a tight
+        stop — never return anything closer than MIN_DIST_PIPS on ANY pair.
+        Without this the ATR branch could still hand back a sub-floor stop."""
+        dist = abs(entry_price - price) / pip_size
+        if dist >= MIN_DIST_PIPS:
+            return price, label
+        if direction == "BUY":
+            price = entry_price - MIN_DIST_PIPS * pip_size
+        else:
+            price = entry_price + MIN_DIST_PIPS * pip_size
+        logger.info(
+            f"🧱 SL FLOOR {MIN_DIST_PIPS}p: {label} widened "
+            f"{dist:.1f}p → {MIN_DIST_PIPS}p | {price:.5f}"
+        )
+        return price, f"FLOOR-{MIN_DIST_PIPS}p"
+
     for name, gran, lookback in TF_LIST:
         zone, atr = _fetch_zone(gran, lookback, direction)
         if zone is None:
@@ -97,11 +115,11 @@ def compute_sl_zone(api, oanda_instrument, direction, entry_price, pip_size, cfg
             sl_atr = entry_price + atr * ATR_MULT
         dist = abs(entry_price - sl_atr) / pip_size
         logger.info(f"🔁 SL ATR-{ATR_MULT}x: {sl_atr:.5f} | Dist={dist:.1f}p")
-        return sl_atr, f"ATR-{ATR_MULT}x {dist:.0f}p"
+        return _floor_guard(sl_atr, f"ATR-{ATR_MULT}x {dist:.0f}p")
 
     if direction == "BUY":
         sl_fix = entry_price - FIXED_PIPS * pip_size
     else:
         sl_fix = entry_price + FIXED_PIPS * pip_size
     logger.info(f"🚨 SL FIXED-{FIXED_PIPS}p: {sl_fix:.5f}")
-    return sl_fix, f"FIXED-{FIXED_PIPS}p"
+    return _floor_guard(sl_fix, f"FIXED-{FIXED_PIPS}p")

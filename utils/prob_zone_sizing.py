@@ -59,7 +59,7 @@ _CFG_FALLBACK: Dict[str, Any] = {
     "C_LO": 0.25,
     "MIN_LOT_LIVE": 1,
     "MIN_LOT_DEMO": 1000,
-    "MIN_TP_PIPS": 10,
+    "MIN_TP_PIPS": 80,
     "REQUIRE_ALIGNED": True,
     "MC_MIN_ALIGNED_PCT": 50.0,
     "REGIME_MIN_MULT": 0.25,
@@ -531,7 +531,12 @@ def _tp_pips(
     base_tp: float,
     cfg: Dict[str, Any],
 ) -> "tuple":
-    """目标分位带留余量 → tp_pips（受 MIN_TP_PIPS 与 TP_MAX_MULT 约束）。"""
+    """目标分位带留余量 → tp_pips（受 MIN_TP_PIPS 与 TP_MAX_MULT 约束）。
+
+    TP 只许"放大"不许"缩小"：base_tp 已是入场时按 ATR 定好的 tp0，概率层
+    不得把它往回缩（历史 bug：一度缩到 10p）。因此结果下限恒为 base_tp，
+    仅当分位带更远时才允许向上扩展到 TP_MAX_MULT 倍。
+    """
     if base_tp <= 0.0:
         return base_tp, 1.0
     min_tp = _as_float(_cfg_get(cfg, "MIN_TP_PIPS", _CFG_FALLBACK["MIN_TP_PIPS"]))
@@ -554,7 +559,9 @@ def _tp_pips(
 
     band_pips = dist_price * (1.0 - margin) / pip
     tp_cap = base_tp * max_mult
-    tp_pips = min(tp_cap, max(min_tp, band_pips))
+    # Floor at base_tp: the prob layer must never pull TP back inside the
+    # ATR-scaled entry distance. It may only expand toward the band edge (cap).
+    tp_pips = max(base_tp, min(tp_cap, max(min_tp, band_pips)))
     return round(tp_pips, 1), (tp_pips / base_tp if base_tp > 0 else 1.0)
 
 

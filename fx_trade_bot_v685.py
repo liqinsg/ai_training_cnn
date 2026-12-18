@@ -20,7 +20,7 @@ import pandas as pd
 import config_bot
 import config
 
-from utils.trading_core import forex_market_closed
+from utils.trading_core import forex_market_closed, SCALE_OUT_LADDER_K
 from utils.strategy_helpers import (
     build_strength_matrix,
     format_strength_ranking,
@@ -717,11 +717,18 @@ def evaluate_trend_and_tp(
     pip_value,
     df_h1,
     weekly_ema100,
+    atr_pips,
     timeframe="H1",
 ):
     cfg = TREND_TP_CONFIG[profile_name]
-    base_pips = TREND_TP_CONFIG["base_tp_pips"]
-    mc_momentum = mc_pct_up / 100.0
+    # TP0 (the ×1 rung) is ATR-sized AT ENTRY and then frozen:
+    #     tp0 = clamp(TP_ATR_MULT × ATR_pips, TP_MIN_PIPS)
+    # ATR is an ENTRY-distance gauge only — it never moves SL/TP while a
+    # position is held. The ×1/×2/×4 ladder and the broker TP (×4) are built
+    # downstream from this frozen tp0.
+    tp_atr_mult = cfg_bot("TP_ATR_MULT", 20)
+    tp_min_pips = cfg_bot("TP_MIN_PIPS", 80)
+    base_pips = max(tp_min_pips, round(atr_pips * tp_atr_mult, 1))
     ema_cross_filter = cfg_bot("TREND_FILTER_ENABLED", False)
     log.info(
         f"🔍 {timeframe} TREND FILTER: ema_cross_filter={ema_cross_filter} | profile={profile_name}"
@@ -836,26 +843,16 @@ def evaluate_trend_and_tp(
             log.info(f"⏭️ SKIP SELL: {reason}")
             return False, 0.0, reason
 
-    # Smart TP — UNIFORM across ALL profiles (P2=P3, Core Strategy Identical).
-    # Uses per-profile tp_normal_mult / tp_strong_mult from TREND_TP_CONFIG
-    # which both default to ×1 / ×2 (MC≥62.5%). No P2/P3 behavioral difference.
-    # LOCKED THRESHOLD (authoritative): mc_pct_up ≥ 62.5% = STRONG momentum
-    profile_tp_cfg = TREND_TP_CONFIG.get(PROFILE_NAME, {})
-    tp_normal_mult = profile_tp_cfg.get("tp_normal_mult", 1.0)
-    tp_strong_mult = profile_tp_cfg.get("tp_strong_mult", 2.0)
-    strong_thr_pct = TREND_TP_CONFIG["mc_strong_threshold"] * 100.0  # = 62.5%
-    if mc_momentum >= TREND_TP_CONFIG["mc_strong_threshold"]:
-        tp_pips = base_pips * tp_strong_mult
-        tp_mode = (
-            f"✅ STRONG MOMENTUM ×{tp_strong_mult:.1f} — MC={mc_pct_up:.1f}% "
-            f"(≥{strong_thr_pct:.1f}% 🔒locked) → TP={tp_pips:.1f}p ({PROFILE_LABEL})"
-        )
-    else:
-        tp_pips = base_pips * tp_normal_mult
-        tp_mode = (
-            f"✅ NORMAL ×{tp_normal_mult:.1f} — MC={mc_pct_up:.1f}% "
-            f"(<{strong_thr_pct:.1f}%) → TP={tp_pips:.1f}p ({PROFILE_LABEL})"
-        )
+    # Smart TP0 (×1 rung) — ATR-sized, UNIFORM across ALL profiles.
+    # The MC strong/×2 path is gone: momentum now selects the ladder rung
+    # (×1/×2/×4) downstream, not the entry distance. tp0 stays the frozen
+    # entry gauge.
+    tp_pips = base_pips
+    tp_mode = (
+        f"✅ TP0 ×1 — ATR={atr_pips:.1f}p × {tp_atr_mult} "
+        f"→ TP0={tp_pips:.1f}p (floor {tp_min_pips}p) "
+        f"MC={mc_pct_up:.1f}% ({PROFILE_LABEL})"
+    )
 
     if weekly_ema100:
         tp_price = _pips_to_price(entry_price, direction, tp_pips, pip_value)
@@ -872,8 +869,30 @@ def evaluate_trend_and_tp(
     return True, round(tp_pips, 1), tp_mode
 
 
+# 固定 SL/TP 参数可由 run.env 覆盖（优先于 config_profile.json）。
+# 白名单式覆盖：只有下列键会被 run.env 拦截，避免误伤其它同名环境变量。
+# 类型由 caster 指定；解析失败则静默回落到 profile → 代码默认。
+_ENV_SLTP_KEYS = {
+    "TP_ATR_MULT": float,
+    "TP_MIN_PIPS": float,
+    "SL_MIN_PIPS": float,
+    "SL_MIN_PIPS_JPY": float,
+    "SL_MIN_DISTANCE_PIPS": float,
+    "SL_FALLBACK_FIXED_PIPS": float,
+    "SL_BUFFER_PIPS": float,
+}
+
+
 def cfg_bot(name, default):
-    # Resolution: active PROFILE dict → config_bot.py → config.py → default.
+    # Resolution: run.env (SL/TP whitelist) → active PROFILE dict →
+    # config_bot.py → config.py → default.
+    if name in _ENV_SLTP_KEYS:
+        _raw = os.getenv(name)
+        if _raw is not None and str(_raw).strip():
+            try:
+                return _ENV_SLTP_KEYS[name](_raw)
+            except (TypeError, ValueError):
+                pass
     if name in P:
         return P[name]
     return getattr(config_bot, name, getattr(config, name, default))
@@ -3206,8 +3225,12 @@ def main():
 
     # Step 7 — Score, Trend Filter, Smart TP & Execute
     log.info("[STEP 7] Scoring + TREND FILTER + SMART TP...")
-    min_sl_pips_jpy, min_sl_pips_std = cfg_bot("MIN_SL_PIPS_JPY", 35), cfg_bot(
-        "MIN_SL_PIPS", 25
+    # Key names must match config_profile.json [risk_trade] (SL_MIN_PIPS /
+    # SL_MIN_PIPS_JPY); the old MIN_SL_PIPS spelling silently fell back to the
+    # 25/35 defaults, so the configured floor never reached this branch.
+    min_sl_pips_jpy, min_sl_pips_std = (
+        cfg_bot("SL_MIN_PIPS_JPY", 150),
+        cfg_bot("SL_MIN_PIPS", 150),
     )
     signal_eval_pairs = list(
         dict.fromkeys(
@@ -3494,14 +3517,17 @@ def main():
             weekly_ema_cache.get(oanda),
             cfg_bot("WEEK_EMA100_FILTER_ENABLED", False),
         )
+        _pip = pip_cache[pair]
+        atr_pips = (atr_val / _pip) if _pip else 0.0
         allow_entry, smart_tp_pips, tp_info = evaluate_trend_and_tp(
             PROFILE_NAME,
             direction,
             mc_pct_up,
             current,
-            pip_cache[pair],
+            _pip,
             pair_data[pair]["df"],
             weekly_ema100,
+            atr_pips,
             timeframe=args.timeframe,
         )
         if not allow_entry:
@@ -3718,10 +3744,15 @@ def main():
                 else round(current + sl_pips * pip_cache[pair], dec)
             )
 
+        # Broker TP sits on the FARTHEST ladder rung (×4). The ×1/×2 rungs are
+        # taken by scale-out thirds; the remaining third rides to this ×4 TP.
+        # SO_TP0 (clientExt) still freezes tp0 — the ×1 distance — so the
+        # ladder stays entry-anchored.
+        _tp_top_mult = max(SCALE_OUT_LADDER_K)
         tp_price = (
-            round(current + tp_pips_eff * pip_cache[pair], dec)
+            round(current + _tp_top_mult * tp_pips_eff * pip_cache[pair], dec)
             if direction == "BUY"
-            else round(current - tp_pips_eff * pip_cache[pair], dec)
+            else round(current - _tp_top_mult * tp_pips_eff * pip_cache[pair], dec)
         )
 
         # ─── L2 · 风险定额仓位（risk-parity sizing）──────────────────────────────
@@ -4009,7 +4040,7 @@ def main():
     ):
         log.info(
             f"   #{i} — {pair} {dir} SCORE={score:.1f} "
-            f"SMART-TP={tp_pips:.1f}p UNITS={units}"
+            f"TP0={tp_pips:.1f}p (+ladder ×1/×2/×4) UNITS={units}"
         )
 
     executed_in_this_run = set()

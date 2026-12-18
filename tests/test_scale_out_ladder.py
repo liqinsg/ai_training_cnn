@@ -23,7 +23,7 @@ def test_long_ladder_prices():
     assert ladder == [
         (pytest.approx(1.1030), pytest.approx(FRAC)),
         (pytest.approx(1.1060), pytest.approx(FRAC)),
-        (pytest.approx(1.1090), pytest.approx(FRAC)),
+        (pytest.approx(1.1120), pytest.approx(FRAC)),
     ]
 
 
@@ -32,7 +32,7 @@ def test_short_ladder_mirrors_below_entry():
     assert ladder == [
         (pytest.approx(1.0970), pytest.approx(FRAC)),
         (pytest.approx(1.0940), pytest.approx(FRAC)),
-        (pytest.approx(1.0910), pytest.approx(FRAC)),
+        (pytest.approx(1.0880), pytest.approx(FRAC)),
     ]
 
 
@@ -43,9 +43,9 @@ def test_ladder_is_monotonic_and_on_profit_side():
 
     assert all(p > entry for p in long_prices)
     assert all(p < entry for p in short_prices)
-    # strictly increasing distance from entry, k = 1,2,3
-    assert long_prices == [entry + k * tp0 * pip for k in (1, 2, 3)]
-    assert short_prices == [entry - k * tp0 * pip for k in (1, 2, 3)]
+    # strictly increasing distance from entry, k = 1,2,4
+    assert long_prices == [entry + k * tp0 * pip for k in (1, 2, 4)]
+    assert short_prices == [entry - k * tp0 * pip for k in (1, 2, 4)]
 
 
 def test_ladder_fractions_sum_to_one():
@@ -54,7 +54,7 @@ def test_ladder_fractions_sum_to_one():
     assert [p for p, _ in ladder] == [
         pytest.approx(150.30),
         pytest.approx(150.60),
-        pytest.approx(150.90),
+        pytest.approx(151.20),
     ]
 
 

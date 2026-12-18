@@ -134,8 +134,9 @@ def test_single_cycle_fires_only_lowest_crossed_rung(monkeypatch, tmp_path):
 
 
 def test_progression_across_cycles(monkeypatch, tmp_path):
+    # price 1.1150 crosses all three rungs (×1=1.1030, ×2=1.1060, ×4=1.1120).
     mgr, spy, holder, pd = _build(
-        monkeypatch, tmp_path, held=9000, price=1.1100, entry=1.1000
+        monkeypatch, tmp_path, held=9000, price=1.1150, entry=1.1000
     )
     mgr.update_all(pd)
     assert _state(tmp_path)[KEY]["fired"] == [0]
@@ -150,8 +151,9 @@ def test_progression_across_cycles(monkeypatch, tmp_path):
 
 
 def test_never_zero_after_full_ladder(monkeypatch, tmp_path):
+    # price 1.1150 ≥ the ×4 rung (1.1120) → the whole ladder is reachable.
     mgr, spy, holder, pd = _build(
-        monkeypatch, tmp_path, held=10000, price=1.1100, entry=1.1000
+        monkeypatch, tmp_path, held=10000, price=1.1150, entry=1.1000
     )
     for _ in range(5):
         mgr.update_all(pd)
@@ -199,7 +201,7 @@ def test_no_tp0_means_no_ladder(monkeypatch, tmp_path):
 
 
 def test_short_ladder_below_entry(monkeypatch, tmp_path):
-    # short at 1.1000, tp0=30p → rungs 1.0970/1.0940/1.0910; 1.0930 crosses rung0.
+    # short at 1.1000, tp0=30p → rungs 1.0970/1.0940/1.0880; 1.0930 crosses rung0.
     mgr, spy, holder, pd = _build(
         monkeypatch, tmp_path, held=10000, price=1.0930, entry=1.1000, side="short"
     )

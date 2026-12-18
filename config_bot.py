@@ -66,7 +66,7 @@ PROB_ZONE_DEFAULTS: Dict = {
     # 环境相关手数下限（bot 启动时按 live/demo 选定 MIN_LOT）
     "MIN_LOT_LIVE": 1,
     "MIN_LOT_DEMO": 1000,
-    "MIN_TP_PIPS": 10,
+    "MIN_TP_PIPS": 80,
     # 开仓门控：MC 对齐概率低于该值 → skip
     "REQUIRE_ALIGNED": True,
     "MC_MIN_ALIGNED_PCT": 50.0,
@@ -217,6 +217,15 @@ def build_profile_cfg(profile_id: int) -> Dict:
         "DEFAULT_LOT_SIZE": get_global("risk_trade.DEFAULT_LOT_SIZE"),
         "SL_MIN_PIPS": get_global("risk_trade.SL_MIN_PIPS"),
         "SL_MIN_PIPS_JPY": get_global("risk_trade.SL_MIN_PIPS_JPY"),
+        # Fixed SL structure (Owner 2026-12-18): SL is reversal insurance, not a
+        # tight stop. Floors are flat across pairs and enforced on every exit
+        # path of sl_zone_hierarchy.compute_sl_zone.
+        "SL_BUFFER_PIPS": get_global("risk_trade.SL_BUFFER_PIPS"),
+        "SL_MIN_DISTANCE_PIPS": get_global("risk_trade.SL_MIN_DISTANCE_PIPS"),
+        "SL_FALLBACK_FIXED_PIPS": get_global("risk_trade.SL_FALLBACK_FIXED_PIPS"),
+        # ATR-scaled TP0 (×1 rung); ladder ×1/×2/×4 applied downstream
+        "TP_ATR_MULT": get_global("risk_trade.TP_ATR_MULT"),
+        "TP_MIN_PIPS": get_global("risk_trade.TP_MIN_PIPS"),
         # tp_trailing
         "DYNAMIC_TP": p.get("DYNAMIC_TP", get_global("tp_trailing.DYNAMIC_TP")),
         "TRAILING_TP": p.get("TRAILING_TP", get_global("tp_trailing.TRAILING_TP")),

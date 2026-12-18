@@ -596,13 +596,14 @@ def reduce_position(
 # Entry-Anchored Scale-Out Targets
 # --------------------------
 # The ladder is anchored to the ENTRY price and scaled by the frozen initial
-# TP distance (tp0): rung k sits at entry ± k·tp0·pip for k = 1,2,3, so every
-# rung is on the profit side by construction. The prior MC-quantile bands were
-# absolute prices measured from a 00:00 UTC snapshot — a different frame from
-# SL/TP — and drifted with the day, so they are no longer used (legacy kept
-# below for traceability).
+# TP distance (tp0): rung k sits at entry ± k·tp0·pip for k = 1,2,4, so every
+# rung is on the profit side by construction. Owner ruling: three rungs at
+# ×1/×2/×4 (each 1/3) — the broker TP rides the FARTHEST rung (×4).
+# The prior MC-quantile bands were absolute prices measured from a 00:00 UTC
+# snapshot — a different frame from SL/TP — and drifted with the day, so they
+# are no longer used (legacy kept below for traceability).
 
-SCALE_OUT_LADDER_K = (1, 2, 3)
+SCALE_OUT_LADDER_K = (1, 2, 4)
 SCALE_OUT_FRACTIONS = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
 
 
@@ -612,7 +613,7 @@ def scale_out_targets(
     """Entry-anchored scale-out ladder → [(target_price, fraction_to_close), ...].
 
     Targets are frozen at ``entry`` as multiples of the initial TP distance
-    (``tp0_pips``): rung k = ``entry ± k·tp0_pips·pip`` for k = 1,2,3, each
+    (``tp0_pips``): rung k = ``entry ± k·tp0_pips·pip`` for k = 1,2,4, each
     closing 1/3. BUY ladders up, SELL ladders down. Returns an empty ladder
     when ``tp0_pips`` / ``pip`` are not positive, so callers must tolerate an
     empty result.
