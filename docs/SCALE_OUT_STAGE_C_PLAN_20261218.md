@@ -1,10 +1,15 @@
 # Scale-Out Stage C 运行方案（全 profile 全局开闸观察）
 
 > 状态：**已开闸（2026-12-18）**。开闸方式 = `run.env: SCALE_OUT_ENABLED=1`（**全局**），
-> 对全部 profile（p1~p4 的 DEMO + LIVE）同时生效（Owner 指定：不作 demo/live、不作 profile 区分）。
+> 对**全部 profile 的所有运行**同时生效（DEMO：p1~p4；LIVE：p2、p3），
+> Owner 指定：不作 demo/live、不作 profile 区分。
 > 前置：Stage A / Stage B 已完成（分支 `v2026d18`）。
 > 依据：`docs/SCALE_OUT_DEV_PLAN_20261218.md` §5 Stage C / §7 验收 / §8 回滚。
 > 设计：`docs/SCALE_OUT_REDESIGN_20261218.md`（未改动）。
+>
+> **来源说明**：本文 §3/§6 的 profile 与 LIVE 范围以**线上 `crontab -l`（2026-12-18）**为准。
+> 仓库内 `crontab` / `crontab.txt` / `crontab.20261022` / `crontab.20261125` 均为**历史快照**，不代表线上，勿作依据。
+> 线上现状：LIVE 行仅 p2（`--lots 20`）与 p3（`--lots 20`）；p1、p4 无 LIVE 行。
 
 ---
 
