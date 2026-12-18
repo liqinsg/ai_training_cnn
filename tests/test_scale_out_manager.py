@@ -229,6 +229,36 @@ def test_state_schema_and_floor_passed_to_reduce(monkeypatch, tmp_path):
 # --------------------------------------------------------------------------
 # account routing (P1) — reduce must use the manager's own api + account
 # --------------------------------------------------------------------------
+def test_get_open_trades_uses_manager_own_api_and_account(monkeypatch):
+    # Read-side routing (same class as P1): the open-trades read must use the
+    # manager's OWN client + account, never trading_core's module defaults, or
+    # the bot would read another account's trades.
+    from oandapyV20.endpoints.trades import OpenTrades
+
+    seen = {}
+
+    def _req(api, request, label="", **kwargs):
+        seen["api"] = api
+        seen["endpoint"] = request
+        return {"trades": []}
+
+    monkeypatch.setattr(U, "_oanda_request", _req)
+    sentinel_api = object()
+    mgr = U.DynamicPositionManager(
+        api=sentinel_api,
+        account_id=ACCOUNT,
+        timeframe="1H",
+        max_hold_bars=12,
+        dry_run=False,
+        enabled=False,
+        scale_out_min_lot=1,
+    )
+    assert mgr._get_open_trades("EUR_USD") == []
+    assert seen["api"] is sentinel_api
+    assert isinstance(seen["endpoint"], OpenTrades)
+    assert f"accounts/{ACCOUNT}/" in seen["endpoint"]._endpoint
+
+
 def test_manager_routes_reduce_to_its_own_api_and_account(monkeypatch, tmp_path):
     # The manager must hand its OWN api client + account_id to reduce_position,
     # never letting it fall back to trading_core's module-level OANDA_ENV
@@ -350,6 +380,28 @@ def test_confirmed_empty_ladder_pruned_without_other_dirty(monkeypatch, tmp_path
     assert "EUR_USD|T9" not in st  # pruned without any dirty trigger
     assert st["GBP_USD|T8"] == _ladder_state()  # unread → preserved
     assert spy.calls == []  # nothing was trimmed
+
+
+def test_instrument_skipped_before_scan_keeps_state(monkeypatch, tmp_path):
+    # An instrument skipped BEFORE the open-trades scan (ATR unavailable) never
+    # enters scale_out_scanned_ok, so its ladder keys must survive even when a
+    # sibling's confirmed-gone prune triggers a save. The prune predicate's
+    # "prefix not in scanned_ok" branch depends on this ordering.
+    _write_state(
+        tmp_path,
+        {"EUR_USD|T9": _ladder_state(), "GBP_USD|T8": _ladder_state()},
+    )
+    mgr, spy, holder, pd = _multi_mgr(monkeypatch, tmp_path, lambda instrument: [])
+
+    def _series(df, name, min_bars=2, context=""):
+        return None if "EURUSD" in context else [1.0, 1.0]
+
+    monkeypatch.setattr(U, "get_safe_series", _series)
+    mgr.update_all(pd)
+
+    st = _state(tmp_path)
+    assert st["EUR_USD|T9"] == _ladder_state()  # skipped pre-scan → kept
+    assert "GBP_USD|T8" not in st  # scanned + empty → pruned
 
 
 # --------------------------------------------------------------------------
