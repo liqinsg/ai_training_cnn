@@ -1726,7 +1726,7 @@ class DynamicPositionManager:
                         f"reason={reason}"
                     )
 
-        if _scale_out_on and scale_out_dirty:
+        if _scale_out_on:
             # Prune only trades POSITIVELY confirmed gone: keep a key when it was
             # seen this cycle, or when its instrument was not successfully
             # scanned (transient read failure, or the pair was not evaluated).
@@ -1738,7 +1738,12 @@ class DynamicPositionManager:
                 if k in scale_out_seen
                 or k.split("|", 1)[0] not in scale_out_scanned_ok
             }
-            _save_scale_out_state(self.account_id, _keep)
+            # Persist when a rung was banked/armed (dirty) OR when a
+            # confirmed-gone ladder was pruned; otherwise skip the write. A lone
+            # confirmed closure must not wait for some unrelated ladder action
+            # to be cleaned up.
+            if scale_out_dirty or _keep != scale_out_state:
+                _save_scale_out_state(self.account_id, _keep)
 
 
 # ============================================================================

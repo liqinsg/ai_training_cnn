@@ -181,3 +181,24 @@ def test_reduce_uses_explicit_client_and_account(monkeypatch):
     assert seen["account_id"] == "ACC-42"
     # the order itself is addressed to the same account
     assert "ACC-42" in fake.last_endpoint._endpoint
+
+
+def test_reduce_falls_back_to_module_client_and_account(monkeypatch):
+    # Backward compatibility: omitting both args keeps the module-level OANDA_ENV
+    # client/account (existing callers must not break).
+    seen = {}
+
+    def _gop(instrument, api=None, account_id=None):
+        seen["api"] = api
+        seen["account_id"] = account_id
+        return _position(long_units=10000)
+
+    monkeypatch.setattr(tc, "get_open_position", _gop)
+    fake = _FakeClient()
+    monkeypatch.setattr(tc, "oanda_client", fake)
+    monkeypatch.setattr(tc, "OANDA_ACCOUNT_ID", "MOD-DEFAULT")
+    result = tc.reduce_position("EUR_USD", units=1000, min_lot=1)
+    assert result is not None
+    assert seen["api"] is fake
+    assert seen["account_id"] == "MOD-DEFAULT"
+    assert "MOD-DEFAULT" in fake.last_endpoint._endpoint

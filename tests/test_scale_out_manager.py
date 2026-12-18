@@ -331,6 +331,27 @@ def test_positively_absent_trade_is_pruned(monkeypatch, tmp_path):
     assert "GBP_USD|T1" in st
 
 
+def test_confirmed_empty_ladder_pruned_without_other_dirty(monkeypatch, tmp_path):
+    # A lone confirmed closure (instrument scanned OK, returns no trade) must be
+    # pruned even when nothing else in the cycle is dirty — no rung armed or
+    # fired. The same save must still preserve an instrument whose read failed.
+    _write_state(
+        tmp_path,
+        {"EUR_USD|T9": _ladder_state(), "GBP_USD|T8": _ladder_state()},
+    )
+
+    def _trades(instrument):
+        return [] if instrument == "EUR_USD" else None  # GBP read fails
+
+    mgr, spy, holder, pd = _multi_mgr(monkeypatch, tmp_path, _trades)
+    mgr.update_all(pd)
+
+    st = _state(tmp_path)
+    assert "EUR_USD|T9" not in st  # pruned without any dirty trigger
+    assert st["GBP_USD|T8"] == _ladder_state()  # unread → preserved
+    assert spy.calls == []  # nothing was trimmed
+
+
 # --------------------------------------------------------------------------
 # gating
 # --------------------------------------------------------------------------
