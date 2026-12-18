@@ -34,9 +34,17 @@ class _ReduceSpy:
         self.calls = []
         self.holder = holder
 
-    def __call__(self, instrument, units=None, fraction=None, min_lot=1):
+    def __call__(
+        self, instrument, units=None, fraction=None, min_lot=1, api=None, account_id=None
+    ):
         self.calls.append(
-            {"instrument": instrument, "units": units, "min_lot": min_lot}
+            {
+                "instrument": instrument,
+                "units": units,
+                "min_lot": min_lot,
+                "api": api,
+                "account_id": account_id,
+            }
         )
         if units:
             self.holder["units"] -= units
@@ -64,6 +72,7 @@ def _build(
     tp_price=None,
     dry_run=False,
     min_lot=1,
+    api=None,
 ):
     _install(monkeypatch, tmp_path)
     holder = {"units": held}
@@ -71,7 +80,7 @@ def _build(
     monkeypatch.setattr(tc, "reduce_position", spy)
 
     mgr = U.DynamicPositionManager(
-        api=None,
+        api=api,
         account_id=ACCOUNT,
         timeframe="1H",
         max_hold_bars=12,
@@ -215,6 +224,111 @@ def test_state_schema_and_floor_passed_to_reduce(monkeypatch, tmp_path):
     assert st["floor"] == 1000
     assert spy.calls[0]["min_lot"] == 1000
     assert spy.calls[0]["units"] == 3333  # min(3333, 10000-1000)
+
+
+# --------------------------------------------------------------------------
+# account routing (P1) — reduce must use the manager's own api + account
+# --------------------------------------------------------------------------
+def test_manager_routes_reduce_to_its_own_api_and_account(monkeypatch, tmp_path):
+    # The manager must hand its OWN api client + account_id to reduce_position,
+    # never letting it fall back to trading_core's module-level OANDA_ENV
+    # defaults (P1): on a multi-account / LIVE setup that fallback trims the
+    # wrong account.
+    sentinel_api = object()
+    mgr, spy, holder, pd = _build(
+        monkeypatch, tmp_path, held=10000, price=1.1100, entry=1.1000, api=sentinel_api
+    )
+    mgr.update_all(pd)
+    assert len(spy.calls) == 1
+    assert spy.calls[0]["api"] is sentinel_api
+    assert spy.calls[0]["account_id"] == ACCOUNT
+
+
+# --------------------------------------------------------------------------
+# state pruning (P2-2) — only drop trades positively confirmed gone
+# --------------------------------------------------------------------------
+def _write_state(tmp_path, state):
+    (tmp_path / f"scale_out_state_{ACCOUNT}.json").write_text(json.dumps(state))
+
+
+def _ladder_state(fired=(0,)):
+    return {
+        "orig": 9000,
+        "side": "long",
+        "tp0_pips": 30.0,
+        "entry": 1.1000,
+        "fired": list(fired),
+        "floor": 1,
+    }
+
+
+def _gbp_trade():
+    return {
+        "id": "T1",
+        "currentUnits": "10000",
+        "price": "1.1000",
+        "openTime": datetime.now(timezone.utc).isoformat(),
+        "clientExtensions": {"comment": "SO_TP0=30"},
+        "stopLossOrder": None,
+        "takeProfitOrder": None,
+    }
+
+
+def _multi_mgr(monkeypatch, tmp_path, trades_fn):
+    """Manager over two pairs; ``trades_fn(instrument)`` drives the broker."""
+    _install(monkeypatch, tmp_path)
+    holder = {"units": 10000}
+    spy = _ReduceSpy(holder)
+    monkeypatch.setattr(tc, "reduce_position", spy)
+    mgr = U.DynamicPositionManager(
+        api=None,
+        account_id=ACCOUNT,
+        timeframe="1H",
+        max_hold_bars=12,
+        dry_run=False,
+        enabled=False,
+        scale_out_min_lot=1,
+    )
+    mgr._get_open_trades = trades_fn
+    mgr._current_price = lambda instrument, s: 1.1100
+    pair_data = {
+        "EURUSD": {"oanda": "EUR_USD", "df": None},
+        "GBPUSD": {"oanda": "GBP_USD", "df": None},
+    }
+    return mgr, spy, holder, pair_data
+
+
+def test_unread_instrument_state_is_preserved(monkeypatch, tmp_path):
+    # EUR_USD's read fails this cycle (None) while GBP_USD fires a rung (making
+    # the manager dirty). The unread ladder must survive: pruning may only drop
+    # trades POSITIVELY confirmed gone (P2-2).
+    _write_state(tmp_path, {"EUR_USD|T9": _ladder_state()})
+
+    def _trades(instrument):
+        return None if instrument == "EUR_USD" else [_gbp_trade()]
+
+    mgr, spy, holder, pd = _multi_mgr(monkeypatch, tmp_path, _trades)
+    mgr.update_all(pd)
+
+    st = _state(tmp_path)
+    assert st["EUR_USD|T9"] == _ladder_state()  # preserved despite read failure
+    assert "GBP_USD|T1" in st  # the firing instrument armed + fired (dirty)
+
+
+def test_positively_absent_trade_is_pruned(monkeypatch, tmp_path):
+    # EUR_USD IS scanned and returns no trade → its ladder is positively gone
+    # and pruned; GBP_USD fires a rung so a save actually happens.
+    _write_state(tmp_path, {"EUR_USD|T9": _ladder_state()})
+
+    def _trades(instrument):
+        return [] if instrument == "EUR_USD" else [_gbp_trade()]
+
+    mgr, spy, holder, pd = _multi_mgr(monkeypatch, tmp_path, _trades)
+    mgr.update_all(pd)
+
+    st = _state(tmp_path)
+    assert "EUR_USD|T9" not in st  # confirmed gone → pruned
+    assert "GBP_USD|T1" in st
 
 
 # --------------------------------------------------------------------------

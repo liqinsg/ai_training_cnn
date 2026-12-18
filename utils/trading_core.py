@@ -62,10 +62,19 @@ def format_price_for_instrument(price, instrument: str) -> str:
     )
 
 
-def get_open_position(instrument: str):
+def get_open_position(instrument: str, api=None, account_id: str | None = None):
+    """Open position for ``instrument``.
+
+    ``api`` / ``account_id`` default to this module's OANDA_ENV-derived client
+    and first account; callers that manage a *specific* account (e.g. the bot
+    on ``-p N`` / ``--live``) must pass them explicitly, otherwise the read
+    targets the wrong account.
+    """
     positions_module = importlib.import_module("oandapyV20.endpoints.positions")
-    req = positions_module.OpenPositions(accountID=OANDA_ACCOUNT_ID)
-    request_with_retry(oanda_client, req, label=f"OpenPositions/{instrument}")
+    _client = api or oanda_client
+    _acct = account_id or OANDA_ACCOUNT_ID
+    req = positions_module.OpenPositions(accountID=_acct)
+    request_with_retry(_client, req, label=f"OpenPositions/{instrument}")
     return next(
         (
             p
@@ -490,6 +499,8 @@ def reduce_position(
     units: int | None = None,
     fraction: float | None = None,
     min_lot: int = 1,
+    api=None,
+    account_id: str | None = None,
 ) -> dict | None:
     """Trim an open position by a partial amount; return the fill transaction.
 
@@ -498,6 +509,10 @@ def reduce_position(
     Sends a single MARKET / REDUCE_ONLY order, so the surviving units keep
     their existing SL/TP. ``min_lot`` is a residual floor: the trim never takes
     the position below it, so a scale-out always keeps a surviving position.
+    ``api`` / ``account_id`` select the broker client + account to act on;
+    they default to this module's OANDA_ENV-derived client/first account, so
+    callers on a specific account MUST pass them explicitly (a module default
+    would trim the wrong account).
     Returns the ``orderFillTransaction`` dict on a fill, or ``None`` when there
     is nothing to reduce / the order is rejected.
     """
@@ -505,7 +520,10 @@ def reduce_position(
         print("[REDUCE] Provide exactly one of units= or fraction=")
         return None
 
-    position = get_open_position(instrument)
+    _client = api or oanda_client
+    _acct = account_id or OANDA_ACCOUNT_ID
+
+    position = get_open_position(instrument, api=_client, account_id=_acct)
     if not position:
         print(f"[REDUCE] No open position for {instrument}")
         return None
@@ -554,7 +572,7 @@ def reduce_position(
         }
     }
     try:
-        resp = oanda_client.request(orders_mod.OrderCreate(OANDA_ACCOUNT_ID, payload))
+        resp = _client.request(orders_mod.OrderCreate(_acct, payload))
     except Exception as e:
         print(f"[REDUCE ERROR] {e}")
         return None

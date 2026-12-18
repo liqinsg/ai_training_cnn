@@ -72,9 +72,11 @@ def test_invalid_inputs_return_empty_ladder(tp0, pip):
 class _FakeClient:
     def __init__(self):
         self.last_payload = None
+        self.last_endpoint = None
 
     def request(self, endpoint):
         self.last_payload = endpoint.data
+        self.last_endpoint = endpoint
         return {"orderFillTransaction": {"price": "1.00000"}}
 
 
@@ -87,7 +89,11 @@ def _position(long_units=0, short_units=0):
 
 def _run_reduce(monkeypatch, *, long_units=0, short_units=0, **kwargs):
     monkeypatch.setattr(
-        tc, "get_open_position", lambda instrument: _position(long_units, short_units)
+        tc,
+        "get_open_position",
+        lambda instrument, api=None, account_id=None: _position(
+            long_units, short_units
+        ),
     )
     fake = _FakeClient()
     monkeypatch.setattr(tc, "oanda_client", fake)
@@ -153,3 +159,25 @@ def test_both_units_and_fraction_rejected(monkeypatch):
     )
     assert result is None
     assert payload is None
+
+
+def test_reduce_uses_explicit_client_and_account(monkeypatch):
+    # P1 regression: the trim must hit the caller's account + client, not the
+    # module-level OANDA_ENV defaults (which would trim the wrong account).
+    seen = {}
+
+    def _gop(instrument, api=None, account_id=None):
+        seen["api"] = api
+        seen["account_id"] = account_id
+        return _position(long_units=10000)
+
+    monkeypatch.setattr(tc, "get_open_position", _gop)
+    fake = _FakeClient()
+    result = tc.reduce_position(
+        "EUR_USD", units=1000, min_lot=1, api=fake, account_id="ACC-42"
+    )
+    assert result is not None
+    assert seen["api"] is fake
+    assert seen["account_id"] == "ACC-42"
+    # the order itself is addressed to the same account
+    assert "ACC-42" in fake.last_endpoint._endpoint

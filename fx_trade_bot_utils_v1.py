@@ -1311,6 +1311,12 @@ class DynamicPositionManager:
         self.scale_out_min_lot = max(0, int(scale_out_min_lot or 0))
 
     def _get_open_trades(self, instrument: str):
+        """Open trades for ``instrument`` on the manager's account.
+
+        Returns ``None`` (not ``[]``) when the broker read fails, so callers can
+        tell "no open trade" apart from "could not read" and avoid pruning
+        ladder state for a trade that may still exist.
+        """
         try:
             resp = _oanda_request(
                 self.api,
@@ -1322,7 +1328,7 @@ class DynamicPositionManager:
             ]
         except Exception as e:
             logger.error(f"  ❌ Failed to fetch trades {instrument}: {e}")
-            return []
+            return None
 
     def _current_price(self, instrument: str, side: str) -> float | None:
         try:
@@ -1421,6 +1427,7 @@ class DynamicPositionManager:
         _scale_out_on = reduce_position_fn is not None and scale_out_targets_fn is not None
         scale_out_state = _load_scale_out_state(self.account_id) if _scale_out_on else {}
         scale_out_seen: set[str] = set()
+        scale_out_scanned_ok: set[str] = set()
         scale_out_dirty = False
 
         for pair, info in pair_data.items():
@@ -1437,10 +1444,21 @@ class DynamicPositionManager:
             decimals = price_decimals(pair)
             pip = 0.01 if "JPY" in pair.upper() else 0.0001
             trades = self._get_open_trades(instrument)
+            if trades is None:
+                # Transient read failure: we cannot confirm any trade is gone,
+                # so this instrument's ladder state is left untouched.
+                continue
+            if _scale_out_on:
+                scale_out_scanned_ok.add(instrument)
             if not trades:
                 continue
             for trade in trades:
                 tid = trade["id"]
+                # A trade that is still present is "seen" even if a later check
+                # (e.g. price fetch) skips it, so its ladder state is never
+                # pruned while the trade lives.
+                if _scale_out_on:
+                    scale_out_seen.add(f"{instrument}|{tid}")
                 units = int(trade["currentUnits"])
                 side = "long" if units > 0 else "short"
                 entry = float(trade["price"])
@@ -1561,7 +1579,11 @@ class DynamicPositionManager:
                                 f"src=tp0={_tp0_pips:.0f}p"
                             )
                             if reduce_position_fn(
-                                instrument, units=_want, min_lot=_floor
+                                instrument,
+                                units=_want,
+                                min_lot=_floor,
+                                api=self.api,
+                                account_id=self.account_id,
                             ):
                                 _fired.add(_idx)
                                 _entry["fired"] = sorted(_fired)
@@ -1705,10 +1727,18 @@ class DynamicPositionManager:
                     )
 
         if _scale_out_on and scale_out_dirty:
-            _save_scale_out_state(
-                self.account_id,
-                {k: v for k, v in scale_out_state.items() if k in scale_out_seen},
-            )
+            # Prune only trades POSITIVELY confirmed gone: keep a key when it was
+            # seen this cycle, or when its instrument was not successfully
+            # scanned (transient read failure, or the pair was not evaluated).
+            # Dropping a merely-unseen key would re-arm the ladder and re-fire a
+            # rung that already banked.
+            _keep = {
+                k: v
+                for k, v in scale_out_state.items()
+                if k in scale_out_seen
+                or k.split("|", 1)[0] not in scale_out_scanned_ok
+            }
+            _save_scale_out_state(self.account_id, _keep)
 
 
 # ============================================================================
