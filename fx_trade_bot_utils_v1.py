@@ -2043,14 +2043,24 @@ def record_cooldown_from_closed_trades(
     remove_cooldown: bool,
     cooldown_state: dict,
     Direction,
+    short_cooldown_state: dict | None = None,
+    short_cooldown_hours: float = 0.0,
 ):
     """Scan recently CLOSED owned trades and lock TP-closed instruments.
 
     Operates directly on ``cooldown_state`` (same shape as load_cooldown output:
     {key: (Direction, until_ts)}). When remove_cooldown=True it also strips
     entries so the caller's state stays in sync.
+
+    [SHORT-EXIT-COOLDOWN 2026-12-25] When ``short_cooldown_state`` is given and
+    ``short_cooldown_hours`` > 0, a SHORT, always-on re-entry lock is written for
+    any recently closed OWNED trade whose broker-side close was a protective
+    order (TP / SL). This is INDEPENDENT of ``remove_cooldown`` (the caller
+    passes the same REMOVE_COOLDOWN-immune dict it uses for the forced
+    TIME_EXPIRY lock), so a short cooling window is armed for every TAKE_PROFIT
+    / STOP_LOSS exit even while the legacy TP-cooldown stays disabled.
     """
-    if cooldown_hours <= 0 and not remove_cooldown:
+    if cooldown_hours <= 0 and not remove_cooldown and short_cooldown_hours <= 0:
         return
     for oanda_inst in list(instruments):
         try:
@@ -2131,6 +2141,49 @@ def record_cooldown_from_closed_trades(
                 logger.info(
                     f"❄️  TP close detected on {oanda_inst} — cooldown applied "
                     f"({cooldown_hours}h, closes-in {(expire_ts - _now_ts) / 3600:.1f}h)"
+                )
+
+        # ── [SHORT-EXIT-COOLDOWN 2026-12-25] always-on, REMOVE_COOLDOWN-immune ──
+        # A broker-side protective exit (TP / SL) just fired on this OWNED trade.
+        # Arm a SHORT re-entry lock so the same pair cannot be re-opened (often in
+        # the opposite direction = whipsaw) for the next short_cooldown_hours.
+        # Anchored at the close time and skipped when stale, so only "recent"
+        # closes arm it. Bot-initiated closes (TIME_EXPIRY / DIRECTION_FLIP /
+        # REBALANCE) are handled by close_wrap instead and arrive here as OTHER —
+        # intentionally NOT locked, so a signal-driven reverse stays atomic.
+        if (
+            short_cooldown_state is not None
+            and short_cooldown_hours > 0
+            and ctype in ("TP", "SL")
+        ):
+            _now_ts = datetime.now(timezone.utc).timestamp()
+            _close_ts = None
+            _close_time_str = t.get("closeTime") or t.get("close_time")
+            if _close_time_str:
+                try:
+                    _close_ts = datetime.fromisoformat(
+                        _close_time_str.replace("Z", "+00:00")
+                    ).timestamp()
+                except Exception:
+                    _close_ts = None
+            if _close_ts is None:
+                logger.warning(
+                    f"⚠️ {oanda_inst}: {ctype} close detected but closeTime "
+                    f"missing/unparsable ({_close_time_str!r}) — short cooldown SKIPPED"
+                )
+            elif _now_ts - _close_ts > short_cooldown_hours * 3600:
+                logger.info(
+                    f"⏭️ {oanda_inst}: stale {ctype} close "
+                    f"({(_now_ts - _close_ts) / 3600:.1f}h ago > "
+                    f"{short_cooldown_hours:.1f}h) — short cooldown SKIPPED"
+                )
+            else:
+                expire_ts = _close_ts + short_cooldown_hours * 3600
+                short_cooldown_state[oanda_inst] = (Direction.NONE, expire_ts)
+                logger.info(
+                    f"❄️  SHORT-EXIT COOLDOWN: {oanda_inst} {ctype} close — "
+                    f"re-entry blocked {short_cooldown_hours:.1f}h "
+                    f"(until {datetime.fromtimestamp(expire_ts, tz=timezone.utc).strftime('%H:%M UTC')})"
                 )
         if remove_cooldown:
             cooldown_state.pop(oanda_inst, None)

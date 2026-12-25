@@ -304,6 +304,36 @@ COOLDOWN_FILE = BASE_DIR / f"cooldown_{PROFILE_NAME}_{_ENV_SUFFIX}.json"
 RESULTS_DIR = BASE_DIR / f"daily_results_{PROFILE_NAME}"
 LOGS_DIR = BASE_DIR / "logs"
 
+# ── [WHIPSAW-FIX 2026-12-25] POST-EXIT RE-ENTRY LOCK ─────────────────────────
+# A bot-initiated FORCED exit (TIME_EXPIRY, MAX_HOLD_BARS reached) must not be
+# immediately undone by re-opening the SAME pair — otherwise the "free a slot"
+# cap merely realises the paper loss and re-establishes the same position at the
+# new price. Observed LIVE (profile 3, ac3) 2026-12-21, single cron run:
+#   ⏰ TIME EXIT EUR_JPY #1919 (held 385 bars) → 📤 CLOSE EUR_JPY → TIME_EXPIRY
+#   @ 173.161 (side=short, -62.8p)              22:30:38-39
+#   ... same run re-scored the pair and re-shorted it:
+#   ✅ OPEN EUR_JPY SELL lots=10 TradeID=1981 @ 173.141    22:30:53
+# i.e. BUY 10 @ 173.161 then SELL 10 @ 173.141 = a 15-second round trip
+# ("buy high / sell low"). This lock is ALWAYS ON and INDEPENDENT of
+# REMOVE_COOLDOWN / COOLDOWN_HOURS_AFTER_TP (the legacy TP-cooldown, disabled in
+# config), so a forced time-exit always buys the pair a cooling-off window.
+# Duration is configurable via POST_EXIT_LOCK_HOURS (env); 0 disables it.
+# [owner 2026-12-25] Set to 4h (compromise between the original 8h and a 2h短冷却).
+POST_EXIT_LOCK_HOURS = float(os.environ.get("POST_EXIT_LOCK_HOURS", "4") or 0)
+# [SHORT-EXIT-COOLDOWN 2026-12-25] The user asked to "enable" a SHORT cooling
+# window for EVERY exit (not just the forced TIME_EXPIRY above): after a
+# broker-side TAKE_PROFIT / STOP_LOSS fires on an owned trade, the same pair is
+# blocked from re-entry for this many hours — the cheaper, always-on guard
+# against 15-minute "close then re-open (often opposite)" whipsaw churn.
+# Independent of REMOVE_COOLDOWN (see record_cooldown_from_closed_trades), so it
+# works even while the legacy TP-cooldown stays disabled in config. 0 disables.
+SHORT_EXIT_COOLDOWN_HOURS = float(
+    os.environ.get("SHORT_EXIT_COOLDOWN_HOURS", "2") or 0
+)
+POST_EXIT_LOCK_FILE = (
+    BASE_DIR / f"post_exit_lock_{PROFILE_NAME}_{_ENV_SUFFIX}.json"
+)
+
 P = config_bot.get_profile(profile_id)
 
 WEIGHTS = P["WEIGHTS"]
@@ -1749,6 +1779,11 @@ log.info(
     f"REMOVE_COOLDOWN={REMOVE_COOLDOWN} scope={COOLDOWN_SCOPE}"
 )
 log.info(f"🔄 DIRECTION-FLIP EXIT: enabled={DIRECTION_FLIP_EXIT_ENABLED}")
+log.info(
+    f"❄️  EXIT COOLDOWN: forced-time-exit={POST_EXIT_LOCK_HOURS:.1f}h | "
+    f"TP/SL short cooldown={SHORT_EXIT_COOLDOWN_HOURS:.1f}h "
+    f"({'ON' if SHORT_EXIT_COOLDOWN_HOURS > 0 else 'OFF'})"
+)
 if COOLDOWN_SCOPE == "currency" and _opt("LEGACY_SCOPE_WARNING", False):  # [OPT-2]
     log.warning(
         "⚠️  COOLDOWN_SCOPE=currency (default) — cooldown matches on bare 3-letter "
@@ -1946,6 +1981,60 @@ def clear_cooldown(pair: str, oanda_instrument: str):
     removed = [k for k in (oanda_instrument, pair) if last_closed.pop(k, None)]
     if removed:
         log.info(f"♻️ COOLDOWN REMOVED: {', '.join(removed)}")
+
+
+# ── [WHIPSAW-FIX 2026-12-25] post-exit re-entry lock ─────────────────────────
+# Same (Direction, until_ts) shape as the TP cooldown so load_cooldown /
+# save_cooldown round-trip it unchanged, but persisted in a SEPARATE file and
+# NOT gated by REMOVE_COOLDOWN (which is True here and would otherwise disable
+# the guard entirely). Armed only by a forced TIME_EXPIRY exit (see close_wrap).
+post_exit_lock = load_cooldown(POST_EXIT_LOCK_FILE, Direction)
+if post_exit_lock:
+    log.info(
+        f"📂 Post-exit lock loaded: {len(post_exit_lock)} persisted entrie(s) "
+        f"from {POST_EXIT_LOCK_FILE.name}"
+    )
+
+
+def is_post_exit_locked(oanda_instrument: str):
+    """Return (locked, remaining_minutes) for a forced-time-exit cooling window."""
+    now_ts = datetime.now(timezone.utc).timestamp()
+    entry = post_exit_lock.get(oanda_instrument)
+    if not entry:
+        return False, 0.0
+    remain_sec = entry[1] - now_ts
+    if remain_sec <= 0:
+        del post_exit_lock[oanda_instrument]
+        return False, 0.0
+    return True, round(remain_sec / 60.0, 1)
+
+
+def set_post_exit_lock(oanda_instrument: str, hours: float | None = None, label: str = "forced time-exit"):
+    """Arm a cooling-off window after a bot-initiated forced (TIME_EXPIRY) exit."""
+    _hours = POST_EXIT_LOCK_HOURS if hours is None else hours
+    if _hours <= 0:
+        return
+    expire_ts = datetime.now(timezone.utc).timestamp() + _hours * 3600
+    post_exit_lock[oanda_instrument] = (Direction.NONE, expire_ts)
+    log.info(
+        f"❄️  POST-EXIT LOCK: {oanda_instrument} blocked for "
+        f"{_hours:.1f}h after {label} (re-entry allowed "
+        f"after {datetime.fromtimestamp(expire_ts, tz=timezone.utc).strftime('%H:%M UTC')})"
+    )
+
+
+def save_post_exit_lock():
+    """Persist the post-exit lock state (no-op when empty)."""
+    if not post_exit_lock:
+        return
+    try:
+        save_cooldown(POST_EXIT_LOCK_FILE, post_exit_lock)
+        log.info(
+            f"💾 Post-exit lock saved: {len(post_exit_lock)} instrument(s) → "
+            f"{POST_EXIT_LOCK_FILE.name}"
+        )
+    except Exception as e:
+        log.warning(f"⚠️ save_post_exit_lock failed: {e!s}")
 
 
 # ── 启动时加载持久化 + 从最近交易刷新 TP 触发的 cooldown ──
@@ -2336,6 +2425,13 @@ def calc_weighted_score(
 def main():
     # Dynamic MAX_OPEN may reassign the concurrency cap below (Profile 2 only).
     global MAX_OPEN, MAX_OPEN_POSITIONS, MAX_SIMULTANEOUS_TRADES
+    # [WHIPSAW-FIX 2026-12-25 · P0-2] Instruments successfully CLOSED this run.
+    # A pair closed earlier in THIS run (Step 5 exits) must not be re-opened by a
+    # later step of the SAME run (Step 7), whatever the close reason — this is the
+    # generic same-cycle guard. It complements the persisted exit locks
+    # (post_exit_lock covers TIME_EXPIRY / TP / SL across runs); this set is
+    # process-local and never survives the run, so it needs no persistence.
+    closed_this_run = set()
     log.info(
         f"\n🤖 RUN v{VERSION} {PROFILE_LABEL} — {ACCOUNT_NAME} | TREND+TP+TOP-N | "
         f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')} | "
@@ -2538,7 +2634,7 @@ def main():
         )
 
         def _early_close_wrap(instr, reason_code=None, detail_msg=""):
-            return close_position(
+            _ok = close_position(
                 api,
                 OANDA_ACCOUNT_ID,
                 instr,
@@ -2548,6 +2644,15 @@ def main():
                 detail_msg=detail_msg,
                 json_log=json_log,
             )
+            # [WHIPSAW-FIX 2026-12-25] Same invariant as close_wrap: a forced
+            # TIME_EXPIRY exit must not be undone by re-opening the pair on the
+            # next run, regardless of which exit manager produced it.
+            if _ok and reason_code == "TIME_EXPIRY":
+                set_post_exit_lock(instr)
+            # [P0-2] Record every successful close for the same-run guard.
+            if _ok:
+                closed_this_run.add(instr)
+            return _ok
 
         if _opt("EARLY_EXIT_PARITY", True):
             dyn_mgr.update_all(pair_data_minimal, _early_close_wrap)
@@ -2584,6 +2689,7 @@ def main():
 
         # ── Persist cooldown + finish ──
         save_cooldown_state(last_closed)
+        save_post_exit_lock()
         log.info(
             f"✅ MAX_OPEN EARLY-GATE run complete — EXIT MGR ran, signal generation skipped. "
             f"{open_pos_count} positions still under management."
@@ -2969,7 +3075,7 @@ def main():
     log.info("[STEP 5] Dynamic Exit Manager...")
 
     def close_wrap(instr, reason_code=None, detail_msg=""):
-        return close_position(
+        _ok = close_position(
             api,
             OANDA_ACCOUNT_ID,
             instr,
@@ -2979,6 +3085,19 @@ def main():
             detail_msg=detail_msg,
             json_log=json_log,
         )
+        # [WHIPSAW-FIX 2026-12-25] A forced TIME_EXPIRY exit must not be undone by
+        # re-opening the same pair this run (or a later one) — arm the post-exit
+        # re-entry lock. DIRECTION_FLIP is intentionally NOT locked: the reverse
+        # order is placed atomically right after the close (see _pending_flips).
+        # REBALANCE (rotation) is NOT locked either — it is signal-driven and the
+        # evicted pair is already pruned from this run's candidates.
+        if _ok and reason_code == "TIME_EXPIRY":
+            set_post_exit_lock(instr)
+        # [P0-2 2026-12-25] Same-run guard: a pair closed now must not be
+        # re-opened by Step 7 of THIS run (any close reason). See closed_this_run.
+        if _ok:
+            closed_this_run.add(instr)
+        return _ok
 
     dyn_mgr = DynamicPositionManager(
         api,
@@ -3082,7 +3201,15 @@ def main():
         REMOVE_COOLDOWN,
         last_closed,
         Direction,
+        # [SHORT-EXIT-COOLDOWN 2026-12-25] also arm the SHORT, always-on cooling
+        # window for broker-side TP/SL closes (writes into the same
+        # REMOVE_COOLDOWN-immune dict the forced TIME_EXPIRY lock uses).
+        short_cooldown_state=post_exit_lock,
+        short_cooldown_hours=SHORT_EXIT_COOLDOWN_HOURS,
     )
+    # Persist immediately: the short cooldown must survive even if this run
+    # exits early (no candidates) before the end-of-main save.
+    save_post_exit_lock()
 
     # ── P0 · 退出可观测性（只读影子）：增量补录券商侧 SL/TP 平仓 ──
     try:
@@ -3250,6 +3377,14 @@ def main():
     all_candidates = []
     _prob_audit = {}  # pair -> probability sizing audit line
     held_scores = {}  # oanda -> owned-position rotation snapshot (方案 C1)
+    # [WHIPSAW-FIX 2026-12-25] oanda -> flip close detail. Flip exits
+    # (QUICK-FLIP / DIRECTION-FLIP) are DEFERRED: the owned position is only
+    # closed in the execution step right before the reverse order is placed.
+    # If the reverse candidate does not survive the remaining gates
+    # (PROB-ZONE skip / RISK-PARITY / lot-normalise / cross-pair CONFLICT /
+    # MAX_OPEN) the owned position is KEPT — so a flip can never close at a
+    # loss and then fail to reverse (which manifests as "sell low, buy high").
+    _pending_flips = {}
 
     # Probability sizing uses the fused MC cache where available, otherwise raw D.
     prob_index = _load_prob_index_once(mc_cache)
@@ -3278,6 +3413,23 @@ def main():
                     f"⏭️ {oanda} IN COOLDOWN scope=pair "
                     f"matched_key={_matched_key} "
                     f"remaining={_remain_mins}min — SKIP"
+                )
+                continue
+            # [WHIPSAW-FIX 2026-12-25] Forced-time-exit cooling window: the pair
+            # was just closed on TIME_EXPIRY — do NOT re-open it (would be a
+            # round trip at ~the same price, undoing the slot release).
+            _locked, _lock_mins = is_post_exit_locked(oanda)
+            if _locked:
+                log.info(
+                    f"⏭️ {oanda} IN POST-EXIT LOCK (forced time-exit cooling "
+                    f"window) remaining={_lock_mins}min — SKIP"
+                )
+                continue
+            # [P0-2 2026-12-25] Same-run guard: the pair was CLOSED earlier in
+            # THIS run (Step 5) — never re-open it now (Step 7), any reason.
+            if oanda in closed_this_run:
+                log.info(
+                    f"⏭️ {oanda} closed_this_run — SKIP re-entry this cycle"
                 )
                 continue
 
@@ -3326,6 +3478,7 @@ def main():
                 )
 
         # ─── QUICK-FLIP + REVISE SL/TP for OWNED positions ───
+        _flip_detail = None
         if owned_trade:
             _open_side = owned_trade.get("direction", "")
             _entry = float(owned_trade["price"])
@@ -3345,27 +3498,20 @@ def main():
             _flip_count = sum([_strength_flip, _mc_flip])
 
             if _flip_count >= 2 and DIRECTION_FLIP_EXIT_ENABLED:
-                _detail = (
-                    f"strength_flip={_strength_flip}, mc_flip={_mc_flip}, "
-                    f"gap={gap:+.2f}, mc_pct_up={mc_pct_up_now:.0f}%, "
-                    f"profit={_profit_pips:.1f}p"
+                _flip_detail = (
+                    f"quick-flip: strength_flip={_strength_flip}, "
+                    f"mc_flip={_mc_flip}, gap={gap:+.2f}, "
+                    f"mc_pct_up={mc_pct_up_now:.0f}%, profit={_profit_pips:.1f}p"
                 )
+                # [WHIPSAW-FIX 2026-12-25] Defer the close — only actually close
+                # the owned position at execution, atomically with the reverse
+                # order, so we never close-at-a-loss without reversing.
                 log.warning(
-                    f"🔄 QUICK-FLIP EXIT {pair} ({_open_side.upper()}): {_detail}"
+                    f"🔄 QUICK-FLIP PENDING {pair} ({_open_side.upper()}): "
+                    f"{_flip_detail} — deferred (close+reverse atomic at exec)"
                 )
-                if close_wrap(oanda, reason_code="DIRECTION_FLIP", detail_msg=_detail):
-                    owned_trade = None
-                    owned_trade_by_oanda[oanda] = None
-                    open_pos_by_oanda[oanda] = False
-                    open_pos_count = max(0, open_pos_count - 1)
-                    trade_lines[pair] = f"📤 {pair} quick-flip\n└─ {_detail}"
-                    log.info(
-                        f"✅ {pair}: quick-flip closed — proceeding to re-entry eval"
-                    )
-                else:
-                    log.error(f"❌ {pair}: quick-flip close FAILED — keeping position")
 
-            if owned_trade is not None:
+            if owned_trade is not None and _flip_detail is None:
                 # 硬抗：持仓期不再自动上移 SL / 外扩 TP（Owner 2026-11-18）。
                 # 已持仓的 pair 继续参与本轮评估：同向信号在下方走 PYRAMID/SKIP-DUPLICATE；
                 # 反向信号走 DIRECTION-FLIP 平仓 + 同周期反手开仓（见本循环后段）。
@@ -3539,29 +3685,18 @@ def main():
                 direction,
                 pair=pair,
             )
-            if DIRECTION_FLIP_EXIT_ENABLED and close_now:
-                log.warning(f"🔄 DIRECTION-FLIP EXIT {pair}: {close_detail}")
-                if close_wrap(
-                    oanda,
-                    reason_code="DIRECTION_FLIP",
-                    detail_msg=close_detail,
-                ):
-                    open_pos_by_oanda[oanda] = False
-                    owned_trade_by_oanda[oanda] = None
-                    owned_trade = None
-                    open_pos_count = max(0, open_pos_count - 1)
-                    trade_lines[pair] = (
-                        f"📤 {pair} closed on opposite signal\n└─ {close_detail}"
-                    )
-                    log.info(
-                        f"✅ {pair}: owned position closed on opposite signal — "
-                        f"proceeding to same-cycle reverse re-entry"
-                    )
-                else:
-                    log.error(
-                        f"❌ {pair}: opposite-signal close failed — keeping existing position"
-                    )
-                    continue
+            if DIRECTION_FLIP_EXIT_ENABLED and close_now and _flip_detail is None:
+                # [WHIPSAW-FIX 2026-12-25] Defer the close — only actually close
+                # the owned position at execution, atomically with the reverse
+                # order. The old behaviour closed here immediately, then the
+                # reverse re-entry could still be SKIPped downstream
+                # (PROB-ZONE / CONFLICT / MAX_OPEN) → "closed at a loss, could
+                # not reverse, price ran the MC way, re-bought higher".
+                _flip_detail = close_detail
+                log.warning(
+                    f"🔄 DIRECTION-FLIP PENDING {pair}: {close_detail} "
+                    f"— deferred (close+reverse atomic at exec)"
+                )
 
             # ─── 补仓 / 金字塔加仓（pyramiding · averaging-down）────────────────
             # 同向已有持仓时，不再一律 SKIP DUPLICATE；若满足补仓条件（仓位 < 标准仓、
@@ -3569,7 +3704,7 @@ def main():
             # 补仓 size = next_prob_rung_up(current_units) - current_units。
             # 补仓单复用已有持仓的 SL/TP（整仓统一退出），开仓条件已在上方全部通过。
             _pyramid_done = False
-            if PYRAMID_ENABLED and owned_trade is not None:
+            if PYRAMID_ENABLED and owned_trade is not None and _flip_detail is None:
                 _owned_dir = str(owned_trade.get("direction", "")).upper()
                 _sig_dir = direction.upper()
                 _same_dir = (_owned_dir in ("LONG", "BUY") and _sig_dir == "BUY") or (
@@ -3657,12 +3792,13 @@ def main():
                 if _pyramid_done:
                     continue
                 # 不满足补仓条件 → SKIP DUPLICATE
-            if owned_trade is not None:
+            if owned_trade is not None and _flip_detail is None:
                 log.info(
                     f"⏭️ {pair}: owned position already open — SKIP DUPLICATE"
                 )
                 continue
             # 反向信号已平旧仓 → 落到下方同周期反手开仓
+            # （WHIPSAW-FIX: _flip_detail 为真时旧仓仍开着，直到执行阶段才真正平仓）
 
         dec = 3 if "JPY" in pair else 5
         # ─── Probability-factor sizing / TP ──────────────────────────────────
@@ -3698,6 +3834,13 @@ def main():
                 f"⏭️ PROB-ZONE SKIP {pair} {direction} — reason={plan['reason']} "
                 f"P_UP={plan['p_up']} aligned={plan['aligned']} — NO ORDER"
             )
+            if _flip_detail is not None:
+                log.warning(
+                    f"🛑 FLIP-ABORTED {pair}: reverse re-entry not viable "
+                    f"(plan={plan['reason']}, P_UP={plan['p_up']}, "
+                    f"aligned={plan['aligned']}) — KEEPING existing "
+                    f"{str(owned_trade.get('direction', '')).upper()} position"
+                )
             continue
         tp_pips_eff = plan["tp_pips"]
         size_units = plan["size_units"]
@@ -3804,6 +3947,12 @@ def main():
                     f"units_raw={_rp['units_raw']} < MIN_LOT "
                     f"{PROB_ZONE_CFG.get('MIN_LOT', 1)} — NO ORDER"
                 )
+                if _flip_detail is not None:
+                    log.warning(
+                        f"🛑 FLIP-ABORTED {pair}: reverse re-entry not viable "
+                        f"(RISK-PARITY reject) — KEEPING existing "
+                        f"{str(owned_trade.get('direction', '')).upper()} position"
+                    )
                 continue
             size_units = _rp_decision["size_units"]
 
@@ -3816,6 +3965,12 @@ def main():
                 f"size={size_units} below 0.125 factor "
                 f"({_minimum_factor_units} units) — NO ORDER"
             )
+            if _flip_detail is not None:
+                log.warning(
+                    f"🛑 FLIP-ABORTED {pair}: reverse re-entry not viable "
+                    f"(size {size_units} below min factor) — KEEPING existing "
+                    f"{str(owned_trade.get('direction', '')).upper()} position"
+                )
             continue
 
         # Snap continuous confidence/risk sizing to the four probability tiers.
@@ -3926,6 +4081,15 @@ def main():
                 size_units,
             )
         )
+        # [WHIPSAW-FIX 2026-12-25] Reverse candidate survived every per-pair
+        # gate → arm the deferred flip. The owned position is closed in the
+        # execution step, right before this reverse order is placed.
+        if _flip_detail is not None:
+            _pending_flips[oanda] = _flip_detail
+            log.info(
+                f"🔁 FLIP-ARMED {pair}: reverse candidate cleared all gates — "
+                f"will close existing position and reverse atomically at exec"
+            )
 
     # ─── Conflict Detection: shared quote currency with opposite direction ─────
     # Within this profile's group, if two or more candidates share the same
@@ -4058,7 +4222,35 @@ def main():
         tp0_pips,
         size_units,
     ) in all_candidates:
-        if open_pos_by_oanda.get(oanda, False):
+        _flip_detail = _pending_flips.pop(oanda, None)
+        if _flip_detail is not None:
+            # [WHIPSAW-FIX 2026-12-25] Atomic reverse-close: the owned position
+            # was kept while this reverse candidate cleared every gate; NOW
+            # close it immediately before placing the reverse order. If the
+            # close fails we abort the flip and keep the position (never strand
+            # the account flat, never close-at-a-loss without reversing).
+            if not close_wrap(
+                oanda, reason_code="DIRECTION_FLIP", detail_msg=_flip_detail
+            ):
+                log.error(
+                    f"❌ {pair}: reverse close failed — aborting flip, keeping "
+                    f"existing position"
+                )
+                continue
+            open_pos_by_oanda[oanda] = False
+            open_pos_count = max(0, open_pos_count - 1)
+            # [P0-2 2026-12-25] Record the flip-close for the same-run guard too.
+            # Harmless here (this pair's reverse is placed in THIS iteration), but
+            # keeps the "every successful close ⇒ closed_this_run" invariant true.
+            closed_this_run.add(oanda)
+            trade_lines[pair] = (
+                f"📤 {pair} closed on opposite signal\n└─ {_flip_detail}"
+            )
+            log.info(
+                f"✅ {pair}: owned position closed on opposite signal — "
+                f"placing reverse order now"
+            )
+        elif open_pos_by_oanda.get(oanda, False):
             log.info(f"⏭️ {pair} ({oanda}): already open — SKIP DUPLICATE")
             continue
         if oanda in executed_in_this_run:
@@ -4207,6 +4399,7 @@ def main():
 
     # ── 持久化 cooldown 状态 ──
     save_cooldown_state(last_closed)
+    save_post_exit_lock()
 
 
 if __name__ == "__main__":
