@@ -223,7 +223,7 @@ def build_profile_cfg(profile_id: int) -> Dict:
         "SL_BUFFER_PIPS": get_global("risk_trade.SL_BUFFER_PIPS"),
         "SL_MIN_DISTANCE_PIPS": get_global("risk_trade.SL_MIN_DISTANCE_PIPS"),
         "SL_FALLBACK_FIXED_PIPS": get_global("risk_trade.SL_FALLBACK_FIXED_PIPS"),
-        # ATR-scaled TP0 (×1 rung); ladder ×1/×2/×4 applied downstream
+        # ATR-scaled TP0 (×1 rung); ladder ×0.5/×1/×2 applied downstream
         "TP_ATR_MULT": get_global("risk_trade.TP_ATR_MULT"),
         "TP_MIN_PIPS": get_global("risk_trade.TP_MIN_PIPS"),
         # tp_trailing

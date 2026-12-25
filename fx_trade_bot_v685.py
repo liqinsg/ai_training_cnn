@@ -754,10 +754,10 @@ def evaluate_trend_and_tp(
     # TP0 (the ×1 rung) is ATR-sized AT ENTRY and then frozen:
     #     tp0 = clamp(TP_ATR_MULT × ATR_pips, TP_MIN_PIPS)
     # ATR is an ENTRY-distance gauge only — it never moves SL/TP while a
-    # position is held. The ×1/×2/×4 ladder and the broker TP (×4) are built
+    # position is held. The ×0.5/×1/×2 ladder and the broker TP (×2) are built
     # downstream from this frozen tp0.
-    tp_atr_mult = cfg_bot("TP_ATR_MULT", 20)
-    tp_min_pips = cfg_bot("TP_MIN_PIPS", 80)
+    tp_atr_mult = cfg_bot("TP_ATR_MULT", 10)
+    tp_min_pips = cfg_bot("TP_MIN_PIPS", 50)
     base_pips = max(tp_min_pips, round(atr_pips * tp_atr_mult, 1))
     ema_cross_filter = cfg_bot("TREND_FILTER_ENABLED", False)
     log.info(
@@ -875,7 +875,7 @@ def evaluate_trend_and_tp(
 
     # Smart TP0 (×1 rung) — ATR-sized, UNIFORM across ALL profiles.
     # The MC strong/×2 path is gone: momentum now selects the ladder rung
-    # (×1/×2/×4) downstream, not the entry distance. tp0 stays the frozen
+    # (×0.5/×1/×2) downstream, not the entry distance. tp0 stays the frozen
     # entry gauge.
     tp_pips = base_pips
     tp_mode = (
@@ -3997,8 +3997,8 @@ def main():
                 else round(current + sl_pips * pip_cache[pair], dec)
             )
 
-        # Broker TP sits on the FARTHEST ladder rung (×4). The ×1/×2 rungs are
-        # taken by scale-out thirds; the remaining third rides to this ×4 TP.
+        # Broker TP sits on the FARTHEST ladder rung (×2). The ×0.5/×1 rungs are
+        # taken by scale-out thirds; the remaining third rides to this ×2 TP.
         # SO_TP0 (clientExt) still freezes tp0 — the ×1 distance — so the
         # ladder stays entry-anchored.
         _tp_top_mult = max(SCALE_OUT_LADDER_K)
@@ -4314,7 +4314,7 @@ def main():
     ):
         log.info(
             f"   #{i} — {pair} {dir} SCORE={score:.1f} "
-            f"TP0={tp_pips:.1f}p (+ladder ×1/×2/×4) UNITS={units}"
+            f"TP0={tp_pips:.1f}p (+ladder ×0.5/×1/×2) UNITS={units}"
         )
 
     executed_in_this_run = set()

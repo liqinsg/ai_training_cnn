@@ -318,3 +318,142 @@
 | 全量对比 | `python -m pytest tests -q --ignore=tests/e2e --ignore=tests/integration --ignore=tests/test_risk_control.py` | **32 failed, 479 passed**（与改动前基线 32 failed / 463 passed 相比，失败数持平，通过 +16 = 新增用例） |
 
 > 说明：全量中的 32 个失败为**仓库预存在**（config schema / data_guard / dry_run_gate 的 PricingInfo vs PositionDetails 等），与本次改动无关。实现过程中新增的 `open_oanda_order(..., dry_run=DRY_RUN_MODE)` 恢复调用一度使 `test_dry_run_gate.py::test_entry_call_wires_dry_run_mode` 失败（应传 `ast.Name`），已改回 `DRY_RUN_MODE` 修复。
+
+---
+
+## 九、`MAX_HOLD_BARS=384` 退出策略评估（数据版 · 不改代码）
+
+> 数据源：`logs/exit_audit_*.jsonl`（券商 CLOSED 成交台账，含 `exit_reason / pips / realized_pl / open-close time`）。
+> 窗口：近期 `12-20 ~ 12-24`（5 日，62 笔）对比基准 `12-05 ~ 12-16`（11 日，274 笔）。
+> 口径说明：`exit_reason` 由券商平仓交易归类 —— `TP`（takeProfit 触发）/`SL`（stopLoss 触发）/ `ACTIVE`（其余一切主动平仓，**含 TIME_EXPIRY / DIRECTION_FLIP / SCORE_DROP / REBALANCE 等**，audit 本身不细分）。
+
+### 9.1 关键事实：出场结构在 12-19 前后发生**反转**
+
+| 窗口 | 笔数 | `TP` | `ACTIVE` | `SL` | `ACTIVE` 中位持仓 | `ACTIVE` 平均 pips |
+|---|---|---|---|---|---|---|
+| **近期 12-20~12-24** | 62 | **1 (1.6%)** | **53 (85.5%)** | 8 (12.9%) | **96.2h** | **−14.3** |
+| 基准 12-05~12-16 | 274 | 145 (52.9%) | 90 (32.8%) | 39 (14.2%) | 1.5h | −2.3 |
+
+- **TP 触发从「11 天 145 笔」塌到「5 天 1 笔」**；`ACTIVE`（到期主动平仓）成为**主出口（85.5%）**。
+- 近期 `ACTIVE` **平均 −14.3 pips、中位持仓 96.2h** —— 恰为 `384 × 0.25h = 96h` 的墙。
+
+### 9.2 证据：近期 `ACTIVE` 平仓的持仓时长**双峰**，主峰压在到期墙上
+
+```
+[  0,   6)h :  8   (快进快出：评分失效/反手等)
+[  6,  24)h :  5
+[ 24,  48)h :  3
+[ 48,  72)h :  7
+[ 72,  94)h :  0   ← 墙前“空档”，无人自然离场
+[ 94, 100)h :  9   ┐
+[100,1000)h : 21   ┘ 30/53 = 57% 顶到/越过 96h 墙
+```
+
+- **30/53（57%）** 的 `ACTIVE` 平仓发生在 ≥96h 处方 —— 即**绝大多数是「扛到强制到期」**，而非信号驱动。
+- 墙前 `[72,94)h` 为**零**：说明仓位不是「接近目标后自然了结」，而是「一直不动、直到被时间打断」。
+- `[100,∞)` 的 21 笔超 96h，主因是**周末休市**：384 根 M15 = 96 个**交易小时**，墙钟时间因闭市被拉长。→ 用墙钟评估 `MAX_HOLD_BARS` 会系统性高估持仓时长。
+
+### 9.3 判定：问题不在 `384` 本身，而在「TP 不可达」
+
+- `MAX_HOLD_BARS=384` 并未被改坏；它只是**在 TP 失效后被动成了唯一出口**。根因是 **12-19（`bd06065`）把 `tp0` 改为 `clamp(20×ATR, 80p)` 并把券商 TP 移到 ×4** 后，TP 距离被推到持仓窗口内**不可达**（详见第七章）。
+- 量级佐证：M15 的 ATR 通常约 8–15 pips，384 根随机游走的期望绝对位移 ≈ `ATR·√384 ≈ 10×19.6 ≈ 196 pips`。而现行 `tp0` 中位约 186p、券商 TP（×4）≈ 540–1176p —— **`tp0` 已贴着「整段窗口可达性」的上沿，×4 更在其外**。→ 到期强平几乎是数学必然。
+- **因此：先修 TP 几何（第十章 A/B/C），`TIME_EXPIRY` 占比应自然回落**；在此之前单独调 `MAX_HOLD_BARS` 只是治标。
+
+### 9.4 三方案对比所需的**日志指标**（现状缺口）
+
+| 指标 | 定义 | 现状 |
+|---|---|---|
+| `held_bars` 分布 | 平仓时的持仓 bar 数 | **可用**（由 open/close 推算） |
+| `exit_reason` 占比 | 各出场原因 | **部分可用**：audit 只到 `ACTIVE`，需从日志细分 `TIME_EXPIRY / DIRECTION_FLIP / SCORE_DROP` |
+| `pl_at_exit` | 平仓 pips / 金额 | **可用** |
+| `signal_at_expiry` | 到期那一刻**原方向信号是否仍成立**（15m 共识 / D 门控 / MC 对齐） | **缺失，需补埋点** |
+| `MFE / MAE` | 持仓期内最大有利 / 不利偏移 | **缺失，需补埋点**（决定「是否本可触及 TP」） |
+| `post_exit_price_drift` | 平仓后 4h / 24h 价格相对平仓价的漂移 | **缺失，需补埋点**（量化「强平是否吃亏」） |
+| `reentry_within_lock` | 平仓后被 4h 锁拦下次的计数 | 无（本轮新增锁可统计） |
+
+### 9.5 策略决策点（供决策，本轮不改代码）
+
+1. **到期前先判信号**：`TIME_EXPIRY` 应是**兜底**，不是主出口。到期时若 `signal_at_expiry` 仍成立，转入评估**续持**。
+2. **续持需硬上限**：最多续 N 根 bar / M 次，避免无限挂账。
+3. **信号失效退出优先**：以「原方向信号失效（强度反转 / D 门控翻转 / 与 MC 方向冲突）」作为**主出场条件**，替代纯时间触发。
+4. **分段续持**：到期且信号仍在 → 半仓续持、半仓落袋（与 scale-out 联合设计）。
+5. **以「交易小时」而非墙钟度量** `MAX_HOLD_BARS`，消除周末系统性偏差。
+6. **反事实回放**：以近 5 日 `ACTIVE` 样本比「到期即平」vs「到期看信号续持」的 pips 差（需先补 `signal_at_expiry` 与 `post_exit_price_drift`）。
+
+### 9.6 FAQ：为什么先补埋点再动 384？
+
+当前 audit **没有** `signal_at_expiry` / `MFE-MAE` / `post_exit_drift` 三项，无法回答「到期时信号是否仍有效」「平仓是否吃亏」。在缺少这三项前调整 384，只能靠猜。**建议顺序：先修 TP 几何（十）→ 补三项埋点 → 用回放数据决定 384 与续持规则。**
+
+---
+
+## 十、Scale-Out A–D 处理建议（数据版 · 待确认）
+
+> 复核第七章 7.5 的 A–D 四项，补充本轮实测数据。**均属 TP 几何 / 策略参数，需用户确认后再动手。**
+
+### 10.1 实测复核
+
+- **scale-out 触发率 = 0**：6 账户 45 条 ladder，`fired_rungs` 合计 **0**（第七章已述，本轮复测一致）。
+- **`tp0`（来自 `scale_out_state`）：134–294 pips，中位约 186p**；券商 TP = ×4 → **536–1176 pips**。
+- **×1 档 = `entry ± 1·tp0` = 原 TP 价** → scale-out 第 1 档与「到达原止盈」**重合**，不是提前分批（设计冗余）。
+- 近 5 日 TP 仅 1 笔 → 与「×4 不可达」互相印证。
+
+### 10.2 建议（含**具体取值**，供确认）
+
+| 方向 | 具体做法 | 推荐取值 | 风险/约束 |
+|---|---|---|---|
+| **A. 重定 ×1 档锚点** | 第 1 档由 `1·tp0` 改为 **`k1·tp0`**（`SCALE_OUT_LADDER_K` 首位从 1 下调） | `k1 = 0.4`（≈ 75p 档） | 必须保证 **×1 档 > SL 距离**，否则刚走一点就减仓 |
+| **B. 收回券商 TP 倍数** | 券商 TP 由 **×4 回落到 ×2**，与 ladder 末档（×2 或 ×3）对齐 | `tp_price = entry ± 2·tp0·pip` | 直接决定 TP 可达性；需与 `MAX_HOLD_BARS` 联立看 |
+| **C. 复核 `tp0` 定尺** | 评估 `TP_ATR_MULT=20 / TP_MIN_PIPS=80` 是否偏大 | 建议试 `TP_ATR_MULT ∈ [8,12]` | 直接移动 TP/ladder 全部几何 |
+| **D. 观测指标** | 周报：`scale-out 触发率 / TP 触发率 / TIME_EXPIRY 占比` | 复用 `exit_audit` + `scale_out_state` | 用于校准 A/B/C |
+
+### 10.3 交付边界
+
+本轮**未改任何策略代码/参数**。A/B/C 三项会直接改变建仓后的止盈几何与风险收益结构，需明确定向后再实施；D 为纯观测，可先行。
+
+---
+
+## 十一、TP 几何实施记录（A+B+C · 2026-12-25）
+
+> **用户定向：「只改 TP（A+B+C，不动 SL）」。** 本节记录实际落地内容、验证结果与遗留风险。
+
+### 11.1 改动清单（仅 TP 几何，SL 三项保持 150p 不动）
+
+| 项 | 文件 | 改动 | 说明 |
+|---|---|---|---|
+| **C. tp0 定尺** | [run.env](file:///home/ubuntu/projects/ai_training_cnn/run.env#L142-L143) | `TP_ATR_MULT 20→10`、`TP_MIN_PIPS 80→50` | 生效实参 |
+| **C. tp0 定尺** | [config_profile.json](file:///home/ubuntu/projects/ai_training_cnn/config_profile.json#L61-L62) | 同两键 `20→10` / `80→50` | 仅 `global.risk_trade` 一处（非 profile_defaults/单 profile） |
+| **C. 代码兜底** | [fx_trade_bot_v685.py](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L759-L760) | `cfg_bot("TP_ATR_MULT", 10)` / `cfg_bot("TP_MIN_PIPS", 50)` | 最低优先级兜底值同步 |
+| **A. ladder 锚点** | [utils/trading_core.py](file:///home/ubuntu/projects/ai_training_cnn/utils/trading_core.py#L606) | `SCALE_OUT_LADDER_K (1,2,4) → (0.5,1,2)` | 第 1 档由 `1·tp0` 提前到 `0.5·tp0` |
+| **B. 券商 TP 倍数** | 同上（`max(SCALE_OUT_LADDER_K)`） | `×4 → ×2`（自动随 A 生效） | [fx_trade_bot_v685.py L4004](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L4004) 无需改逻辑，仅注释 |
+| 注释/日志同步 | [fx_trade_bot_v685.py](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py)、[config_bot.py](file:///home/ubuntu/projects/ai_training_cnn/config_bot.py#L226)、[run.env](file:///home/ubuntu/projects/ai_training_cnn/run.env#L139-L140) | `×1/×2/×4 → ×0.5/×1/×2`、`×4 → ×2` | 纯文案，不改行为 |
+| 测试期望值 | [tests/test_scale_out_ladder.py](file:///home/ubuntu/projects/ai_training_cnn/tests/test_scale_out_ladder.py)、[tests/test_scale_out_manager.py](file:///home/ubuntu/projects/ai_training_cnn/tests/test_scale_out_manager.py) | 硬编码档位价随 K 更新 | 断言结构不变，仅参考价 |
+
+`MAX_HOLD_BARS`、同向重入策略、`SCALE_OUT_FRACTIONS`（仍 1/3 各档）、SL 全部未动。
+
+### 11.2 几何前后对比（tp0=30、entry=1.1000 为例）
+
+| 档位 | 旧 K=(1,2,4) | 新 K=(0.5,1,2) |
+|---|---|---|
+| 第 1 档 | ×1 = +30.0p → 1.1030 | ×0.5 = +15.0p → 1.1015 |
+| 第 2 档 | ×2 = +60.0p → 1.1060 | ×1 = +30.0p → 1.1030 |
+| 第 3 档 | ×4 = +120.0p → 1.1120 | ×2 = +60.0p → 1.1060 |
+| 券商 TP | ×4 = +120.0p | ×2 = +60.0p |
+
+### 11.3 验证
+
+```
+$ python -m pytest tests/test_scale_out_ladder.py tests/test_scale_out_manager.py -q
+45 passed in 2.32s
+
+$ python -m pytest tests -q --ignore=tests/e2e --ignore=tests/integration --ignore=tests/test_risk_control.py
+32 failed, 481 passed in 19.26s
+```
+
+- 全量 32 failed 与**改动前基线完全一致**（`git stash` 前后同为 32 failed / 481 passed），失败全部集中在 `test_unified_profiles / dry_run_gate / config_resolution` 等**既有**用例，与本次 TP 几何无关 → **无新增回归**。
+
+### 11.4 遗留风险（须明确）
+
+1. **×0.5 档可能 < SL 距离**：`tp0 = clamp(10×ATR, 50)`，ATR≈8–15p → `tp0≈80–150p` → **×0.5 档 ≈ 40–75p**，**显著小于 SL 地板 150p**。即第 1 批减仓的实际盈亏比 < 0.5（约 1:2 逆风）。**本轮按用户定向保留 SL 不动**，故该耦合尚未消除——若要封闭，需下调 SL 地板或抬高 `k1`。
+2. **D 项（埋点/周报）未做**：`scale-out 触发率 / TP 触发率 / TIME_EXPIRY 占比` 观测尚未落地，A/B/C 的校准缺少数据闭环。
+3. **券商级可达性待观察**：B 项把券商 TP 收回到 ×2（tp0≈80–150p → 160–300p），较旧 ×4 大幅接近持仓窗口可达区间，但**需实盘若干周验证 TP 触发率是否回升**。
+
