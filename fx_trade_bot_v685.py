@@ -2421,6 +2421,111 @@ def calc_weighted_score(
     }
 
 
+# ─── FLIP EXECUTION GUARDS (NAKED-SHORT FIX 2026-12-25) ───────────────────────
+# A DIRECTION_FLIP / QUICK-FLIP reverse is NOT atomic: OANDA has no single
+# request that closes one trade and opens its opposite in one shot (the account
+# is per-trade/hedging, so an opposite order opens a NEW trade). We therefore
+# issue two requests — close, then open reverse — and every failure in between
+# can strand the account flat. These helpers make the close depend on the
+# reverse being locally possible, and recover the pre-flip position when the
+# broker rejects the reverse order. The remaining broker-level window (close
+# fills, reverse is rejected) is covered by restore + a loud alert, never by a
+# silent swallow.
+def _flip_exec_plan(
+    *,
+    flip_detail,
+    already_executed: bool,
+    is_open_owned: bool,
+    open_pos_count: int,
+    max_open: int,
+    entries_this_run: int,
+    max_entries: int,
+):
+    """Decide how Step 7 must treat a candidate BEFORE closing anything.
+
+    Returns ``(action, reason)`` with ``action`` in ``{"SKIP", "FLIP", "OPEN"}``.
+
+    The owned position of a flip may only be closed when its reverse order can
+    actually be attempted this iteration. Every locally-decidable gate that
+    could skip the reverse (already-executed, MAX_OPEN, MAX_ENTRIES) is therefore
+    evaluated here — a flip that fails any of them returns ``SKIP`` and the
+    caller MUST NOT close the owned position (avoids the naked-short stranding).
+    """
+    if already_executed:
+        return "SKIP", "selected earlier this run"
+    if flip_detail is None and is_open_owned:
+        return "SKIP", "owned position already open — duplicate"
+    # A reverse frees the owned slot before its own order is placed, so one-in
+    # one-out must not be blocked by the cap; account for the freed slot.
+    _slots = open_pos_count - (1 if flip_detail is not None else 0)
+    if max_open and _slots >= max_open:
+        return "SKIP", f"MAX_OPEN={max_open} reached"
+    if max_entries and entries_this_run >= max_entries:
+        return "SKIP", f"MAX_ENTRIES this run = {max_entries} reached"
+    return ("FLIP" if flip_detail is not None else "OPEN"), None
+
+
+def _flip_recovery_plan(owned_trade):
+    """Build the restore spec from the pre-flip owned-trade snapshot.
+
+    Returns ``{"direction","units","sl","tp","trade_id"}`` or ``None`` when the
+    snapshot cannot support a safe restore (unknown side / non-positive units).
+    """
+    if not owned_trade:
+        return None
+    _d = str(owned_trade.get("direction", "") or "").strip().upper()
+    if _d in ("LONG", "BUY"):
+        _side = "BUY"
+    elif _d in ("SHORT", "SELL"):
+        _side = "SELL"
+    else:
+        return None
+    try:
+        _units = abs(int(float(owned_trade.get("units", 0) or 0)))
+    except (TypeError, ValueError):
+        return None
+    if _units <= 0:
+        return None
+    return {
+        "direction": _side,
+        "units": _units,
+        "sl": owned_trade.get("sl"),
+        "tp": owned_trade.get("tp"),
+        "trade_id": owned_trade.get("trade_id"),
+    }
+
+
+def _attempt_flip_recovery(spec, *, get_position_fn, open_fn):
+    """Restore the pre-flip position after the reverse order failed.
+
+    Returns ``(outcome, detail)`` with ``outcome`` in
+    ``{"RESTORED", "SKIPPED_STILL_OPEN", "FAILED"}``. Never raises.
+
+    ``get_position_fn() -> bool`` (True = position still open) and
+    ``open_fn(spec) -> dict`` (OANDA-style response) are injected so the caller
+    wires the real API and tests can assert each branch.
+    """
+    try:
+        _still_open = bool(get_position_fn())
+    except Exception as e:  # position recheck failed → treat as unrecoverable
+        return "FAILED", f"position recheck failed: {type(e).__name__}: {e}"
+    if _still_open:
+        # The close was a no-op (e.g. MARKET_HALTED) → the original position is
+        # intact; restoring would open a DUPLICATE. Do nothing.
+        return "SKIPPED_STILL_OPEN", "position still open — nothing to restore"
+    if not spec:
+        return "FAILED", "no restore spec (original trade snapshot incomplete)"
+    try:
+        _resp = open_fn(spec) or {}
+    except Exception as e:
+        return "FAILED", f"restore exception {type(e).__name__}: {e}"
+    _status = _resp.get("status", "UNKNOWN")
+    if _status in ("OK", "DRY_RUN"):
+        return "RESTORED", f"restored {spec['direction']} {spec['units']} units (status={_status})"
+    _reason = _resp.get("message") or _resp.get("reason") or _status
+    return "FAILED", f"restore rejected status={_status} | {_reason}"
+
+
 # ─── MAIN TRADING FLOW ───────────────────────────────────────────────────────
 def main():
     # Dynamic MAX_OPEN may reassign the concurrency cap below (Profile 2 only).
@@ -3088,7 +3193,10 @@ def main():
         # [WHIPSAW-FIX 2026-12-25] A forced TIME_EXPIRY exit must not be undone by
         # re-opening the same pair this run (or a later one) — arm the post-exit
         # re-entry lock. DIRECTION_FLIP is intentionally NOT locked: the reverse
-        # order is placed atomically right after the close (see _pending_flips).
+        # order is placed right after the close (see _pending_flips). NOTE: the
+        # close and the reverse open are TWO separate OANDA requests, not one
+        # atomic fill — the residual broker-level window is covered by the
+        # NAKED-SHORT FIX helpers (_flip_exec_plan / _attempt_flip_recovery).
         # REBALANCE (rotation) is NOT locked either — it is signal-driven and the
         # evicted pair is already pruned from this run's candidates.
         if _ok and reason_code == "TIME_EXPIRY":
@@ -3503,12 +3611,13 @@ def main():
                     f"mc_flip={_mc_flip}, gap={gap:+.2f}, "
                     f"mc_pct_up={mc_pct_up_now:.0f}%, profit={_profit_pips:.1f}p"
                 )
-                # [WHIPSAW-FIX 2026-12-25] Defer the close — only actually close
-                # the owned position at execution, atomically with the reverse
-                # order, so we never close-at-a-loss without reversing.
+                # [WHIPSAW-FIX 2026-12-25] Defer the close — only close the owned
+                # position at execution, and only once the reverse is locally
+                # placeable, so we never close-at-a-loss without reversing. (The
+                # close + reverse are two separate OANDA requests.)
                 log.warning(
                     f"🔄 QUICK-FLIP PENDING {pair} ({_open_side.upper()}): "
-                    f"{_flip_detail} — deferred (close+reverse atomic at exec)"
+                    f"{_flip_detail} — deferred (at exec; close+reverse = 2 OANDA requests)"
                 )
 
             if owned_trade is not None and _flip_detail is None:
@@ -3686,16 +3795,17 @@ def main():
                 pair=pair,
             )
             if DIRECTION_FLIP_EXIT_ENABLED and close_now and _flip_detail is None:
-                # [WHIPSAW-FIX 2026-12-25] Defer the close — only actually close
-                # the owned position at execution, atomically with the reverse
-                # order. The old behaviour closed here immediately, then the
+                # [WHIPSAW-FIX 2026-12-25] Defer the close — only close the owned
+                # position at execution, and only once the reverse is locally
+                # placeable. The old behaviour closed here immediately, then the
                 # reverse re-entry could still be SKIPped downstream
                 # (PROB-ZONE / CONFLICT / MAX_OPEN) → "closed at a loss, could
-                # not reverse, price ran the MC way, re-bought higher".
+                # not reverse, price ran the MC way, re-bought higher". (The
+                # close + reverse are two separate OANDA requests.)
                 _flip_detail = close_detail
                 log.warning(
                     f"🔄 DIRECTION-FLIP PENDING {pair}: {close_detail} "
-                    f"— deferred (close+reverse atomic at exec)"
+                    f"— deferred (at exec; close+reverse = 2 OANDA requests)"
                 )
 
             # ─── 补仓 / 金字塔加仓（pyramiding · averaging-down）────────────────
@@ -4088,7 +4198,7 @@ def main():
             _pending_flips[oanda] = _flip_detail
             log.info(
                 f"🔁 FLIP-ARMED {pair}: reverse candidate cleared all gates — "
-                f"will close existing position and reverse atomically at exec"
+                f"will close existing position and place reverse at exec (2 requests)"
             )
 
     # ─── Conflict Detection: shared quote currency with opposite direction ─────
@@ -4209,6 +4319,61 @@ def main():
 
     executed_in_this_run = set()
     entries_this_run = 0
+
+    # [NAKED-SHORT FIX 2026-12-25] If a reverse order fails AFTER the owned
+    # position was closed, restore the pre-flip position (same side/units/SL/TP)
+    # and shout if that also fails — never leave the account silently flat.
+    def _flip_recover(pair, oanda_inst, spec, err_detail):
+        def _pos_open():
+            _st, _p = get_open_position(api, OANDA_ACCOUNT_ID, oanda_inst)
+            return _st == PositionStatus.OPEN
+
+        def _open_restore(_spec):
+            return open_oanda_order(
+                api,
+                OANDA_ACCOUNT_ID,
+                oanda_inst,
+                _spec["direction"],
+                _spec["units"],
+                _spec["sl"],
+                _spec["tp"],
+                dry_run=DRY_RUN_MODE,
+                tags=OWNER_TAGS,
+                comment=OWNER_COMMENT,
+                client_ext={
+                    "id": f"{OWNER_CLIENT_EXT_ID}_{oanda_inst}",
+                    "tag": OWNER_CLIENT_EXT_TAG,
+                },
+            )
+
+        _outcome, _detail = _attempt_flip_recovery(
+            spec, get_position_fn=_pos_open, open_fn=_open_restore
+        )
+        if _outcome == "RESTORED":
+            log.warning(f"♻️ FLIP-RECOVERED {pair} ({oanda_inst}): {_detail}")
+            send_telegram_message(
+                f"♻️ FLIP-RECOVERED {pair}\n"
+                f"└─ reverse order failed: {err_detail}\n└─ {_detail}"
+            )
+            trade_lines[pair] = (
+                f"♻️ {pair} reverse failed → original position restored\n└─ {_detail}"
+            )
+        elif _outcome == "SKIPPED_STILL_OPEN":
+            log.info(f"🔁 FLIP-NOOP {pair} ({oanda_inst}): {_detail}")
+        else:  # FAILED — no safe restore: loud, actionable, never silent
+            log.error(
+                f"🚨 FLIP-RECOVERY FAILED {pair} ({oanda_inst}) | "
+                f"reverse_err={err_detail} | restore={_detail} | spec={spec} — "
+                f"account may be FLAT, manual check required"
+            )
+            send_telegram_message(
+                f"🚨 FLIP-RECOVERY FAILED {pair}\n"
+                f"└─ reverse order error: {err_detail}\n"
+                f"└─ restore error: {_detail}\n"
+                f"└─ account may be FLAT — manual check required"
+            )
+            trade_lines[pair] = f"🚨 [FLIP-RECOVERY FAILED] {pair} — {_detail}"
+
     for (
         _,
         FINAL,
@@ -4223,12 +4388,40 @@ def main():
         size_units,
     ) in all_candidates:
         _flip_detail = _pending_flips.pop(oanda, None)
-        if _flip_detail is not None:
-            # [WHIPSAW-FIX 2026-12-25] Atomic reverse-close: the owned position
-            # was kept while this reverse candidate cleared every gate; NOW
-            # close it immediately before placing the reverse order. If the
-            # close fails we abort the flip and keep the position (never strand
-            # the account flat, never close-at-a-loss without reversing).
+        # [NAKED-SHORT FIX 2026-12-25] Decide BEFORE closing whether the reverse
+        # can be attempted this run. Every locally-decidable gate that could skip
+        # the reverse (already-executed, MAX_OPEN, MAX_ENTRIES) is evaluated
+        # here; a flip failing any of them is SKIPped WITHOUT closing, so the
+        # owned position is never stranded flat by local logic.
+        _action, _skip_reason = _flip_exec_plan(
+            flip_detail=_flip_detail,
+            already_executed=(oanda in executed_in_this_run),
+            is_open_owned=open_pos_by_oanda.get(oanda, False),
+            open_pos_count=open_pos_count,
+            max_open=MAX_OPEN,
+            entries_this_run=entries_this_run,
+            max_entries=MAX_ENTRIES,
+        )
+        if _action == "SKIP":
+            if _flip_detail is not None:
+                log.info(
+                    f"🔁 FLIP-KEPT {pair} ({oanda}): {_skip_reason} — "
+                    f"no reverse this run, existing position kept"
+                )
+            elif _skip_reason == "owned position already open — duplicate":
+                log.info(f"⏭️ {pair} ({oanda}): already open — SKIP DUPLICATE")
+            elif _skip_reason == "selected earlier this run":
+                log.info(f"⏭️ {pair} ({oanda}): selected in this run — SKIP DUPLICATE")
+            else:
+                log.info(f"⏭️ {pair}: {_skip_reason} — SKIP")
+            continue
+
+        # Safe to act. For a flip: capture the restore spec, then close the owned
+        # position right before placing the reverse order. If the close fails we
+        # abort the flip and keep the position (never close-at-a-loss w/o reverse).
+        _restore_spec = None
+        if _action == "FLIP":
+            _restore_spec = _flip_recovery_plan(owned_trade_by_oanda.get(oanda))
             if not close_wrap(
                 oanda, reason_code="DIRECTION_FLIP", detail_msg=_flip_detail
             ):
@@ -4250,18 +4443,6 @@ def main():
                 f"✅ {pair}: owned position closed on opposite signal — "
                 f"placing reverse order now"
             )
-        elif open_pos_by_oanda.get(oanda, False):
-            log.info(f"⏭️ {pair} ({oanda}): already open — SKIP DUPLICATE")
-            continue
-        if oanda in executed_in_this_run:
-            log.info(f"⏭️ {pair} ({oanda}): selected in this run — SKIP DUPLICATE")
-            continue
-        if open_pos_count >= MAX_OPEN:
-            log.info(f"⏭️ {pair}: MAX_OPEN={MAX_OPEN} reached — SKIP")
-            continue
-        if MAX_ENTRIES and entries_this_run >= MAX_ENTRIES:
-            log.info(f"⏭️ {pair}: MAX_ENTRIES this run = {MAX_ENTRIES} reached — SKIP")
-            continue
 
         if DRY_RUN_MODE:
             _r = _open_reasons.get(pair, "UNKNOWN")
@@ -4371,6 +4552,10 @@ def main():
                 trade_lines[pair] = (
                     f"⚠️ [REDUCED] {pair} {direction} Score={FINAL:.1f} — reduced existing pos"
                 )
+                # [NAKED-SHORT FIX] For a flip the owned position is already closed,
+                # so a REDUCED reverse means no reverse was established → restore.
+                if _action == "FLIP":
+                    _flip_recover(pair, oanda, _restore_spec, "reverse status=REDUCED")
             else:
                 reason = resp.get("message") or resp.get("reason") or status
                 log.error(
@@ -4379,11 +4564,21 @@ def main():
                 trade_lines[pair] = (
                     f"❌ [FAILED {status}] {pair} {direction} Score={FINAL:.1f} — {reason}"
                 )
+                # [NAKED-SHORT FIX] The close already happened; recover the position.
+                if _action == "FLIP":
+                    _flip_recover(
+                        pair, oanda, _restore_spec, f"reverse status={status} | {reason}"
+                    )
         except Exception as e:
             log.error(f"❌ ORDER FAILED {pair}: {type(e).__name__}: {e}")
             trade_lines[pair] = (
                 f"❌ [EXCEPTION] {pair} {direction} Score={FINAL:.1f} — {type(e).__name__}: {e}"
             )
+            # [NAKED-SHORT FIX] The close already happened; recover the position.
+            if _action == "FLIP":
+                _flip_recover(
+                    pair, oanda, _restore_spec, f"reverse exception {type(e).__name__}: {e}"
+                )
 
     if trade_lines:
         summary = (

@@ -236,3 +236,85 @@
 | D. 观测指标 | 增加「scale-out 触发率 / TP 触发率 / TIME_EXPIRY 占比」周报 | 用于校准 A/B/C |
 
 > 上述 A–D 均需用户确认后再动手；本轮仅完成「冷却 enable + scale-out 近端分析」。
+
+---
+
+## 八、DIRECTION_FLIP / QUICK-FLIP「裸空」修复（2026-12-25 · 本轮新增）
+
+> 背景：审查反馈指出——修复 B 里所谓「原子化」并不成立：**平旧仓**与**开反手单**是两个独立的 OANDA 请求，中间仍会经过 `MAX_ENTRIES` / `MAX_OPEN` 等本地门控，且下单本身可能失败。任一环节失败都会把账户留在**空仓**（裸空）。本轮专门收敛这一失败窗口。
+
+### 8.1 修改文件
+
+| 文件 | 变更 |
+|---|---|
+| `fx_trade_bot_v685.py` | 新增 3 个模块级 helper；重构 Step-7 执行循环（预门控 + 失败恢复接线）；去「atomic」误导注释 |
+| `tests/test_flip_atomic.py` | 新增，18 用例（行为断言 + 走线断言） |
+
+**未改动**：`MAX_HOLD_BARS`、同向重入策略、SL/TP 参数、`config_profile.json`、其它交易策略（已用 `git diff` 逐 hunk 核对，无无关改动）。
+
+### 8.2 新增代码
+
+- **`_flip_exec_plan(...)`**：**平仓之前**统一评估所有本地可判定门控，返回 `("SKIP"|"FLIP"|"OPEN", reason)`：
+  - `already_executed`（本轮已选过）→ SKIP；
+  - 无 flip 却已持自有仓（重复）→ SKIP；
+  - `MAX_OPEN`：反手按「一进一出」算槽位（`_slots = open_pos_count - 1`），满仓也能反手，但**普通新开**会被拦；
+  - `MAX_ENTRIES`：本轮额度用尽 → SKIP。
+- **`_flip_recovery_plan(trade)`**：从原持仓快照生成恢复 spec `{direction, units, sl, tp, trade_id}`；side 映射 `LONG/BUY→BUY`、`SHORT/SELL→SELL`，units 取绝对值；快照不全 → `None`。
+- **`_attempt_flip_recovery(spec, get_position_fn, open_fn)`**：反手失败后尝试恢复原仓；**永不抛异常**；返回 `("RESTORED"|"SKIPPED_STILL_OPEN"|"FAILED", detail)`；若仓位仍在（例如休市 no-op 平仓）则不动，避免重复开仓。
+
+### 8.3 保护的失败路径（逐条）
+
+| # | 失败路径 | 处理 |
+|---|---|---|
+| 1 | 本轮无开仓额度 / 已执行 / 重复 | `_flip_exec_plan` 返回 SKIP → **不 close**，打印 `🔁 FLIP-KEPT`，原仓保留 |
+| 2 | 平旧仓失败 | `if not close_wrap(...): continue` → **不下反手单**，保留原仓 |
+| 3 | 反手单 `REDUCED`（未真正建立） | 调 `_flip_recover` → 按原方向/units/SL/TP 恢复 |
+| 4 | 反手单 `ORDER FAILED`（券商拒绝） | 同上恢复并校验结果 |
+| 5 | 反手单抛异常 | 同上恢复并校验结果 |
+| 6 | 恢复仍失败 | **高优先级** `🚨 FLIP-RECOVERY FAILED` 日志 + Telegram 告警，含品种 / 原 trade ID / 平仓结果 / 反手错误；提示「账号可能空仓，需人工核查」——不静默吞掉 |
+
+### 8.4 是否能保证「真正的券商级原子反手」
+
+**不能。** 经核实 OANDA 账户是**逐笔（per-trade）**模型，**不存在**「一次请求同时平旧仓 + 开反手仓」的原子接口。因此：
+
+- 平仓与新开仓 = **两个独立 OANDA 请求**，两者之间永远存在**券商级失败窗口**（网络中断、进程被杀、两次请求之间账户状态变化等）。
+- 本轮的修复只保证：**所有「本地可判定」的失败路径不再把账户留在空仓**（要求 1、2），并把**本地无法预先判定**的券商失败（要求 3）转为「恢复 + 响亮告警」，而不是静默裸空。
+- 残余风险（无法用代码消除）：即「平仓成功、反手请求发出前进程终止」这一窄窗口。此窗口只能靠**监控/告警 + 人工**兜底，故在代码注释（`_flip_exec_plan` 上方）与本节明确说明，**不再宣称原子成交**。
+
+### 8.5 `MAX_HOLD_BARS=384` 无条件到期平仓——评估提纲（本轮不改代码）
+
+> 本轮按要求**未触碰** `MAX_HOLD_BARS`。以下是「到期平仓 / 续持 / 信号失效退出」三方案对比所需采集的日志指标与决策点，供后续单独评估。
+
+**A. 需要补采/汇总的日志指标（按 pair × 平仓原因）**
+
+| 指标 | 定义 | 用途 |
+|---|---|---|
+| `held_bars` 分布 | 每笔平仓时的持仓 bar 数 | 判断 384 是否为「绝大多数仓位的实际终点」 |
+| `exit_reason` 占比 | `TIME_EXPIRY` / `SL` / `TP` / `DIRECTION_FLIP` / `SCORE_DROP` … | 当前 `TIME_EXPIRY≈85%`，证明到期是主出口 |
+| `pl_at_exit` | 每笔平仓时的盈亏（pips / 金额） | 到期出场是否长期在盈亏平衡附近（当前 mean −14p） |
+| `signal_at_expiry` | 到期那一刻的原方向信号是否仍成立（强度 / D 门控 / MC 对齐） | 区分「信号已失效该走」与「信号仍在却被强平」 |
+| `post_exit_price_drift` | 平仓后 N 小时（如 4h / 24h）价格相对平仓价的漂移 | 量化「平了之后是继续涨还是回落」——直接检验强平是否吃亏 |
+| `max_favorable / adverse excursion` | 持仓期内最大浮盈 / 浮亏 | 判断仓位是否本有机会触及 TP |
+| `reentry_within_lock` | 平仓后被 4h 锁拦下的次数 | 校准 `POST_EXIT_LOCK_HOURS` |
+
+**B. 策略决策点**
+
+1. **到期时先判信号**：到期不等于离场——若 `signal_at_expiry` 仍成立且浮盈未恶化，应评估**续持**而非强平。
+2. **续持上限**：若引入续持，需设「最多续 N 根 bar / 最多续 M 次」的硬上限，避免仓位无限期挂账。
+3. **信号失效即离场**：以「原方向信号失效（强度反转 / D 门控翻转 / 与 MC 方向冲突）」作为主出场条件，替代纯时间触发。
+4. **分段续持**：可考虑「到期时若信号仍在 → 半仓续持、半仓落袋」，与 scale-out 联合设计（见第七章 7.5）。
+5. **与 4h 锁联动**：续持方案下 `POST_EXIT_LOCK_HOURS` 是否需要区分「主动续持」与「真正出场」两种语义。
+6. **回测口径**：以近 5 日 / 近 2 周 `ACTIVE` 平仓样本做反事实回放，对比「到期即平」vs「到期看信号续持」的 pips 差。
+
+**C. 本轮交付边界**：以上仅为**评估提纲**，不含任何代码改动；`MAX_HOLD_BARS` 与退出策略维持现状，待用户确认后再单独实施。
+
+### 8.6 本轮验收
+
+| 项目 | 命令 | 结果 |
+|---|---|---|
+| 语法编译 | `python -m py_compile fx_trade_bot_v685.py` | `COMPILE_OK` |
+| 裸空定向 | `python -m pytest tests/test_flip_atomic.py -q` | **18 passed** |
+| 冷锁定向 | `python -m pytest tests/test_flip_atomic.py tests/test_post_exit_lock.py tests/test_short_exit_cooldown.py -q` | **35 passed** |
+| 全量对比 | `python -m pytest tests -q --ignore=tests/e2e --ignore=tests/integration --ignore=tests/test_risk_control.py` | **32 failed, 479 passed**（与改动前基线 32 failed / 463 passed 相比，失败数持平，通过 +16 = 新增用例） |
+
+> 说明：全量中的 32 个失败为**仓库预存在**（config schema / data_guard / dry_run_gate 的 PricingInfo vs PositionDetails 等），与本次改动无关。实现过程中新增的 `open_oanda_order(..., dry_run=DRY_RUN_MODE)` 恢复调用一度使 `test_dry_run_gate.py::test_entry_call_wires_dry_run_mode` 失败（应传 `ast.Name`），已改回 `DRY_RUN_MODE` 修复。
