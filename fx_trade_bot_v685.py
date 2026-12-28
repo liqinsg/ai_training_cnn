@@ -1393,8 +1393,10 @@ DYNAMIC_TP = cfg_bot("DYNAMIC_TP", False)
 
 # ─── 持仓最大时长 (bars) → TIME_EXPIRY 全平 ───────────────────────────────────
 # 优先级: CLI (无) > run.env [MAX_HOLD_BARS] > config profile > 代码默认 12。
-# 历史值 9999 (≈104 天) 事实关闭该退出; Owner 2026-12-16 裁定降到 384
-# (15m×384 ≈ 96h ≈ 4 天), 让占满的 MAX_OPEN 槽位能被系统性释放 (方案 C2)。
+# 历史值 9999 (≈104 天) 事实关闭该退出; Owner 2026-12-16 降到 384
+# (15m×384 ≈ 96h ≈ 4 天)。
+# Owner 2026-12-28 裁定: 关闭「到期即平」——max_hold <= 0 时该退出被禁用,
+# 腾位改由信号驱动的 ROTATION (方案 C1) 独占负责。
 MAX_HOLD_BARS = cfg_bot("MAX_HOLD_BARS", 12)
 _max_hold_source = "config profile"
 _env_max_hold_raw = os.getenv("MAX_HOLD_BARS")
@@ -1404,7 +1406,11 @@ if _env_max_hold_raw is not None and _env_max_hold_raw.strip():
         _max_hold_source = "run.env [MAX_HOLD_BARS]"
     except ValueError:
         pass
-log.info(f"⏰ MAX_HOLD_BARS: {MAX_HOLD_BARS} (source: {_max_hold_source})")
+log.info(
+    f"⏰ MAX_HOLD_BARS: {MAX_HOLD_BARS}"
+    f"{' (DISABLED — 到期强平关闭)' if MAX_HOLD_BARS <= 0 else ''} "
+    f"(source: {_max_hold_source})"
+)
 
 
 # ─── 方案 C1 · 跨对轮换 (Evict-Weakest Rotation) ──────────────────────────────

@@ -1486,7 +1486,10 @@ class DynamicPositionManager:
                 bars_held = (
                     (utcnow_safe() - open_time).total_seconds() / 3600 / bar_hours
                 )
-                if bars_held >= self.max_hold:
+                # max_hold <= 0 disables the unconditional time-based forced
+                # exit entirely (Owner 2026-12-28): slot release is delegated
+                # to the signal-driven ROTATION path instead.
+                if self.max_hold > 0 and bars_held >= self.max_hold:
                     detail = f"held {bars_held:.1f} bars >= max_hold={self.max_hold}"
                     logger.info(f"⏰ TIME EXIT {pair} #{tid}: {detail}")
                     logger.info(
@@ -1721,7 +1724,9 @@ class DynamicPositionManager:
                         hold_extra = ""
                     logger.info(
                         f"🚪 EXIT_DECISION: HOLD pair={pair} oanda={instrument} "
-                        f"side={side} bars_held={bars_held:.1f}/{self.max_hold} "
+                        f"side={side} "
+                        f"bars_held={bars_held:.1f}/"
+                        f"{self.max_hold if self.max_hold > 0 else 'off'} "
                         f"profit={profit_pips:.1f}p{hold_extra} "
                         f"reason={reason}"
                     )
