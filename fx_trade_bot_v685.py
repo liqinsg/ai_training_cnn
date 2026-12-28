@@ -71,6 +71,7 @@ from oandapyV20.endpoints.pricing import PricingInfo
 
 # from portfolio_balance import balance_from_config
 from sl_zone_hierarchy import compute_sl_zone
+from utils.candidate_ranking import rank_candidates, reserve_rotation_slot
 from utils.prob_zone_sizing import (
     PROB_FACTORS,
     apply_strong_momentum_bonus,
@@ -4324,6 +4325,9 @@ def main():
                 f"will close existing position and place reverse at exec (2 requests)"
             )
 
+    # Highest FINAL first: the order loop below fills slots in list order.
+    all_candidates = rank_candidates(all_candidates)
+
     # ─── Conflict Detection: shared quote currency with opposite direction ─────
     # Within this profile's group, if two or more candidates share the same
     # quote currency but have opposite directions (e.g. short AUDUSD + long
@@ -4519,8 +4523,10 @@ def main():
                         if close_wrap(_weak_oanda, reason_code="REBALANCE", detail_msg=_detail):
                             open_pos_by_oanda[_weak_oanda] = False
                             open_pos_count = max(0, open_pos_count - 1)
-                            # 剔除被换出 pair 的候选, 防止空出的槽位本轮又被自己重新占回
-                            all_candidates = [c for c in all_candidates if c[3] != _weak_oanda]
+                            # 空出的槽位只给触发轮换的候选 (被换出的 pair 同时剔除)
+                            all_candidates = reserve_rotation_slot(
+                                all_candidates, _best[3], open_pos_by_oanda
+                            )
                             log.info(
                                 f"🔁 ROTATION FREED slot: open_pos_count → {open_pos_count} "
                                 f"(candidate {_best_pair} may open this run)"
