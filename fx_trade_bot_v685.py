@@ -362,6 +362,18 @@ log.info(
     f"🧺 MAX_PER_CURRENCY: {MAX_PER_CURRENCY} "
     f"({'unlimited' if MAX_PER_CURRENCY <= 0 else 'per-currency cap'})"
 )
+# 方向性币种敞口守卫 (方案 D1). 若某候选在某共享币种(基础或计价)上的方向与
+# 现有敞口(已持仓 + 本轮已接受候选)净方向相反 → 跳过该候选. 0 = 关(旧行为, 可逆回滚).
+# 目的: 拦截「同币种反向对冲」误开, 如同时 LONG USD_JPY (空 JPY) 与
+# SHORT EUR_JPY (多 JPY). 与 B2 不同, 本守卫是方向感知的.
+CCY_DIR_GUARD = 0
+_env_cdg_raw = os.getenv("CCY_DIR_GUARD")
+if _env_cdg_raw is not None and _env_cdg_raw.strip():
+    try:
+        CCY_DIR_GUARD = int(float(_env_cdg_raw))
+    except ValueError:
+        pass
+log.info(f"🧭 CCY_DIR_GUARD: {'on' if CCY_DIR_GUARD > 0 else 'off'}")
 MAX_ENTRIES_THIS_RUN = P["MAX_ENTRIES_THIS_RUN"]
 MIN_CONVICTION = P["MIN_CONVICTION"]
 # Direction/rank gate. Priority: CLI (none exposed yet) > run.env MIN_GAP > PROFILE.
@@ -4380,6 +4392,74 @@ def main():
                 f"🧺 CCY-BUCKET (max {MAX_PER_CURRENCY}/ccy): "
                 f"{len(all_candidates)}/{_before_ccy} remain "
                 f"({_before_ccy - len(all_candidates)} skipped)"
+            )
+
+    # ─── 方案 D1 · 方向性币种敞口守卫 (任意共享币种, 含持仓) ──────────────────────
+    # 与 B2(方向无关计数)互补: 本守卫按「方向」判定。若某候选在某共享币种(基础
+    # 或计价)上的方向与现有净敞口相反 → 跳过该候选(保留更强者)。现有敞口 =
+    # 已持仓 + 本轮已接受的候选。仅当 CCY_DIR_GUARD > 0 时生效, 默认关(旧行为)。
+    # 目的: 拦截「同币种反向对冲」误开, 如同时 LONG USD_JPY(空 JPY) 与
+    # SHORT EUR_JPY(多 JPY) —— 两者 JPY 腿方向相反, 冲突检测只看本轮候选,
+    # 而 B2 方向无关, 均无法拦截。
+    if CCY_DIR_GUARD and CCY_DIR_GUARD > 0:
+        def _dir_sign(_d):
+            _d = str(_d).upper()
+            if _d in ("BUY", "LONG"):
+                return 1
+            if _d in ("SELL", "SHORT"):
+                return -1
+            return 0
+
+        _ccy_sign = defaultdict(int)  # 币种 → 净敞口方向 (+1 多 / -1 空 / 0 中性)
+        _ccy_unknown = set()          # 方向未知的已持仓币种(保守: 视为冲突)
+        for _o, _is_open in open_pos_by_oanda.items():
+            if not _is_open:
+                continue
+            _cp = str(_o).split("_")
+            if len(_cp) < 2:
+                continue
+            _sgn = _dir_sign((owned_trade_by_oanda.get(_o) or {}).get("direction"))
+            if _sgn == 0:
+                _ccy_unknown.add(_cp[0])
+                _ccy_unknown.add(_cp[1])
+                continue
+            _ccy_sign[_cp[0]] += _sgn
+            _ccy_sign[_cp[1]] -= _sgn
+
+        _dir_rejected = set()
+        # 元组首元素为 -FINAL, 故升序 == FINAL 降序(先纳入更强者)
+        for _c in sorted(all_candidates, key=lambda c: c[0]):
+            _o, _p, _d = _c[3], _c[2], _c[4]
+            if open_pos_by_oanda.get(_o, False):
+                continue  # 已持仓 pair 的反手/重复: 敞口由持仓代表, 交由反手逻辑处理
+            _sgn = _dir_sign(_d)
+            if _sgn == 0:
+                continue
+            _base, _quote = pair_parts[_p]
+            _hit = None
+            for _x, _x_sign in ((_base, _sgn), (_quote, -_sgn)):
+                if _x in _ccy_unknown:
+                    _hit = _x
+                    break
+                if _ccy_sign[_x] and _ccy_sign[_x] * _x_sign < 0:
+                    _hit = _x
+                    break
+            if _hit is not None:
+                _dir_rejected.add(id(_c))
+                log.info(
+                    f"🧭 CCY-DIR-GUARD: skip {_p} {_d} — conflicts on {_hit} "
+                    f"(existing net={_ccy_sign.get(_hit, '?')})"
+                )
+                continue
+            _ccy_sign[_base] += _sgn
+            _ccy_sign[_quote] -= _sgn
+
+        if _dir_rejected:
+            _before_dir = len(all_candidates)
+            all_candidates = [c for c in all_candidates if id(c) not in _dir_rejected]
+            log.info(
+                f"🧭 CCY-DIR-GUARD: {len(all_candidates)}/{_before_dir} remain "
+                f"({_before_dir - len(all_candidates)} skipped)"
             )
 
     # ─── 方案 C1 · 跨对轮换 (Evict-Weakest Rotation) ────────────────────────────
