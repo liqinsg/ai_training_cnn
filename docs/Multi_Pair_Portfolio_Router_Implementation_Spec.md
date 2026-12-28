@@ -55,12 +55,12 @@ Step 3：实现核心仲裁库（portfolio_router）
 实现综合打分与排序：融合 raw_score、tanh(alignment) 与 space_score。
 实现持仓去重：
 单币种净敞口上限检查（max_ccy_exposure）。
-滚动收益率同向相关性检查（max_corr）。
+滚动收益率同向相关性检查（max_corr）——**Deferred，本迭代不实现**。
 本轮放行名额上限（max_new_positions_per_tick，默认 1）。
 Step 4：接入 SDK 与 Shadow Mode 验证
 
 在下单前调用 router.decide(request)，但 Shadow 阶段不拦截实际下单，仅记录 selected 与 rejected_candidates。
-核对日志：确认类似 GBP/JPY SHORT 在强 GBP 环境下能被正确识别并给出拒绝原因（如 ALIGNMENT_BELOW_THRESHOLD、CCY_EXPOSURE_LIMIT、HIGH_CORRELATION）。
+核对日志：确认类似 GBP/JPY SHORT 在强 GBP 环境下能被正确识别并给出拒绝原因（如 ALIGNMENT_BELOW_THRESHOLD、CCY_EXPOSURE_LIMIT）。**影子日志契约：`rejected[].reason` 不得出现 `HIGH_CORRELATION`（本迭代 Deferred）。**
 Step 5：灰度切换与回滚预案
 
 开启 enforce_routing = True，先以微仓（如现有 2~4 units 级别）运行。
@@ -79,7 +79,7 @@ RejectReason:
 - "STALE_SNAPSHOT"            # 行情/信号快照过期
 - "ALIGNMENT_BELOW_THRESHOLD" # 方向与货币强弱差不匹配
 - "CCY_EXPOSURE_LIMIT"        # 超过单币种净敞口上限
-- "HIGH_CORRELATION"          # 与现有同向持仓相关性超阈值
+- "HIGH_CORRELATION"          # 与现有同向持仓相关性超阈值 —— Deferred：本迭代不实现，decide() 不得产生该 reason
 - "QUOTA_EXCEEDED"            # 超过本轮允许新增仓位数
 - "INVALID_INPUT"             # 缺少必要字段或序列长度不一致
   4.2 数据模型
@@ -90,7 +90,7 @@ from typing import Dict, List, Optional
 @dataclass(frozen=True)
 class RouterConfig:
     max_ccy_exposure: int = 1                 # 单币种净敞口绝对值上限
-    max_corr: float = 0.70                    # 同向滚动相关系数上限
+    max_corr: float = 0.70                    # 同向滚动相关系数上限（Deferred：本迭代不实现相关性检查，该项保留占位）
     min_alignment: float = 0.10               # 最小强弱对齐阈值
     max_new_positions_per_tick: int = 1       # 单轮最多放行开仓数
     max_staleness_ms: int = 5000              # 快照最大允许延迟（毫秒）
@@ -156,7 +156,10 @@ class PortfolioRouterSDK:
         """计算各单一货币强弱得分。"""
 
     def decide(self, request: DecisionRequest) -> DecisionResponse:
-        """执行全市场横向打分、敞口/相关性去重并返回放行与淘汰明细。"""
+        """执行全市场横向打分、敞口去重并返回放行与淘汰明细。
+
+        注意：本迭代不实现相关性检查，本方法**不得**产生 HIGH_CORRELATION 原因码。
+        """
 
     def explain_pair(self, request: DecisionRequest, pair: str) -> dict:
         """调试/回放接口：返回指定货币对在本轮快照下的得分拆解与拦截原因。"""
@@ -173,6 +176,6 @@ Response: 200 OK -> DecisionResponse JSON；409 Conflict（同 request_id 冲突
 逆强弱拦截测试：GBP 强、JPY 弱时，GBP/JPY SHORT 应进入 rejected 且 reason == "ALIGNMENT_BELOW_THRESHOLD"。
 横向择优测试：同轮存在 GBP/AUD LONG（高分）与 GBP/USD LONG（低分），max_new_positions_per_tick=1 时只放行 GBP/AUD LONG。
 同向敞口去重测试：已有 EUR/JPY SHORT 时，同轮 GBP/JPY SHORT 若触发 max_ccy_exposure 应被拦截。
-相关性拦截测试：候选单与现有同向持仓收益率相关系数 > max_corr 时返回 HIGH_CORRELATION。
+相关性拦截测试（@pytest.mark.deferred，移出本迭代 M1 验收集）：候选单与现有同向持仓收益率相关系数 > max_corr 时返回 HIGH_CORRELATION。本迭代不实现，不作为 M1 准入门槛；未来实现时从相关性专题（窗口长度、最小样本、同向方向符号）单独立项。
 快照过期测试：snapshot_ts_ms - candidate.updated_at_ms > max_staleness_ms 时返回 STALE_SNAPSHOT。
 幂等与确定性测试：相同 DecisionRequest 重复调用 decide() 输出完全一致。
