@@ -1,0 +1,165 @@
+From bef7ebc7a9da5462bf0f1c4809403a3f10680995 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 06:38:07 +0800
+Subject: [PATCH] fix: rank entry candidates by FINAL; give rotation slot to
+ its trigger
+
+Candidates were executed in scan order, so MAX_OPEN / MAX_ENTRIES could
+admit weaker pairs ahead of stronger ones. After a rotation eviction the
+freed slot could also go to a pair other than the one that justified it.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013jRYmLLH4v4RNMye68Vz1A
+---
+ fx_trade_bot.py                 |  4 +++
+ fx_trade_bot_v685.py            | 10 ++++++--
+ tests/test_candidate_ranking.py | 45 +++++++++++++++++++++++++++++++++
+ utils/candidate_ranking.py      | 27 ++++++++++++++++++++
+ 4 files changed, 84 insertions(+), 2 deletions(-)
+ create mode 100644 tests/test_candidate_ranking.py
+ create mode 100644 utils/candidate_ranking.py
+
+diff --git a/fx_trade_bot.py b/fx_trade_bot.py
+index bbed9c0..6343cff 100644
+--- a/fx_trade_bot.py
++++ b/fx_trade_bot.py
+@@ -67,6 +67,7 @@ from fx_trade_bot_ml import ensure_model
+ 
+ # from portfolio_balance import balance_from_config
+ from sl_zone_hierarchy import compute_sl_zone
++from utils.candidate_ranking import rank_candidates
+ from utils.prob_zone_sizing import (
+     apply_strong_momentum_bonus,
+     below_min_prob_factor,
+@@ -2800,6 +2801,9 @@ def main():
+             )
+         )
+ 
++    # Highest FINAL first: the order loop below fills slots in list order.
++    all_candidates = rank_candidates(all_candidates)
++
+     # ─── Conflict Detection: shared quote currency with opposite direction ─────
+     # Within this profile's group, if two or more candidates share the same
+     # quote currency but have opposite directions (e.g. short AUDUSD + long
+diff --git a/fx_trade_bot_v685.py b/fx_trade_bot_v685.py
+index fd254b0..5585118 100644
+--- a/fx_trade_bot_v685.py
++++ b/fx_trade_bot_v685.py
+@@ -71,6 +71,7 @@ from oandapyV20.endpoints.pricing import PricingInfo
+ 
+ # from portfolio_balance import balance_from_config
+ from sl_zone_hierarchy import compute_sl_zone
++from utils.candidate_ranking import rank_candidates, reserve_rotation_slot
+ from utils.prob_zone_sizing import (
+     PROB_FACTORS,
+     apply_strong_momentum_bonus,
+@@ -4324,6 +4325,9 @@ def main():
+                 f"will close existing position and place reverse at exec (2 requests)"
+             )
+ 
++    # Highest FINAL first: the order loop below fills slots in list order.
++    all_candidates = rank_candidates(all_candidates)
++
+     # ─── Conflict Detection: shared quote currency with opposite direction ─────
+     # Within this profile's group, if two or more candidates share the same
+     # quote currency but have opposite directions (e.g. short AUDUSD + long
+@@ -4519,8 +4523,10 @@ def main():
+                         if close_wrap(_weak_oanda, reason_code="REBALANCE", detail_msg=_detail):
+                             open_pos_by_oanda[_weak_oanda] = False
+                             open_pos_count = max(0, open_pos_count - 1)
+-                            # 剔除被换出 pair 的候选, 防止空出的槽位本轮又被自己重新占回
+-                            all_candidates = [c for c in all_candidates if c[3] != _weak_oanda]
++                            # 空出的槽位只给触发轮换的候选 (被换出的 pair 同时剔除)
++                            all_candidates = reserve_rotation_slot(
++                                all_candidates, _best[3], open_pos_by_oanda
++                            )
+                             log.info(
+                                 f"🔁 ROTATION FREED slot: open_pos_count → {open_pos_count} "
+                                 f"(candidate {_best_pair} may open this run)"
+diff --git a/tests/test_candidate_ranking.py b/tests/test_candidate_ranking.py
+new file mode 100644
+index 0000000..a4354b6
+--- /dev/null
++++ b/tests/test_candidate_ranking.py
+@@ -0,0 +1,45 @@
++from pathlib import Path
++
++import pytest
++
++from utils.candidate_ranking import rank_candidates, reserve_rotation_slot
++
++ROOT = Path(__file__).resolve().parent.parent
++
++
++def cand(pair, score):
++    return (-score, score, pair, pair, "BUY")
++
++
++def pairs(candidates):
++    return [c[2] for c in candidates]
++
++
++def test_highest_score_first_when_scanned_in_ascending_order():
++    scanned = [cand("EUR_USD", 52.0), cand("GBP_JPY", 61.0), cand("AUD_JPY", 88.0)]
++    assert pairs(rank_candidates(scanned)) == ["AUD_JPY", "GBP_JPY", "EUR_USD"]
++
++
++def test_ties_keep_scan_order():
++    scanned = [cand("EUR_USD", 60.0), cand("GBP_JPY", 60.0)]
++    assert pairs(rank_candidates(scanned)) == ["EUR_USD", "GBP_JPY"]
++
++
++def test_rotation_slot_goes_only_to_trigger():
++    ranked = [cand("GBP_JPY", 70.0), cand("EUR_USD", 45.0)]
++    out = reserve_rotation_slot(ranked, "GBP_JPY", {"AUD_JPY": False})
++    assert pairs(out) == ["GBP_JPY"]
++
++
++def test_rotation_keeps_reversals_behind_trigger():
++    ranked = [cand("USD_JPY", 90.0), cand("GBP_JPY", 70.0), cand("EUR_USD", 45.0)]
++    out = reserve_rotation_slot(ranked, "GBP_JPY", {"USD_JPY": True})
++    assert pairs(out) == ["GBP_JPY", "USD_JPY"]
++
++
++@pytest.mark.parametrize("script", ["fx_trade_bot.py", "fx_trade_bot_v685.py"])
++def test_bots_rank_before_arbitration_and_execution(script):
++    src = (ROOT / script).read_text(encoding="utf-8")
++    ranked = src.index("all_candidates = rank_candidates(all_candidates)")
++    assert ranked < src.index("# ─── Conflict Detection")
++    assert ranked < src.index("# Execute Top Candidates")
+diff --git a/utils/candidate_ranking.py b/utils/candidate_ranking.py
+new file mode 100644
+index 0000000..e51c6de
+--- /dev/null
++++ b/utils/candidate_ranking.py
+@@ -0,0 +1,27 @@
++"""Ordering rules for entry candidates.
++
++A candidate is the tuple built by the trading bots:
++``(-FINAL, FINAL, pair, oanda_instrument, direction, ...)``.
++"""
++
++
++def rank_candidates(candidates):
++    """Return candidates with the highest FINAL first; ties keep scan order."""
++    return sorted(candidates, key=lambda c: c[0])
++
++
++def reserve_rotation_slot(candidates, trigger_oanda, open_pos_by_oanda):
++    """Give the slot freed by rotation to the candidate that justified it.
++
++    Keeps the trigger (moved to the front, so MAX_ENTRIES cannot be used up
++    before it) and candidates on already-open instruments (reversals, which
++    need no new slot). Other new entries are dropped for this run, so a weaker
++    pair cannot take the slot if the trigger's order fails.
++    """
++    trigger = [c for c in candidates if c[3] == trigger_oanda]
++    held = [
++        c
++        for c in candidates
++        if c[3] != trigger_oanda and open_pos_by_oanda.get(c[3], False)
++    ]
++    return trigger + held
+-- 
+2.43.0
+
