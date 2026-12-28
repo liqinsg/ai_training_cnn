@@ -4,9 +4,9 @@
 
 | Item | Content |
 |---|---|
-| Version | v1.1 (most rulings confirmed; to be finalized after the `USE_TOP_PAIRS_ONLY` approach is decided) |
+| Version | v1.2 (external review incorporated; items marked **[confirm]** change an earlier ruling or design and need the Owner's approval) |
 | Date | 2026-12-29 |
-| Status | **DRAFT — pending external review of the English version (Claude) + finalization after the remaining approach is decided; do not begin coding before finalization** |
+| Status | **DRAFT — pending Owner confirmation of the [confirm] items and Section 12.2; do not begin coding before finalization** |
 | Applies to entry point | `fx_trade_bot_v685.py` (the only live entry point); `config_profile.json`; `run.env`; `utils/` |
 | Related documents | `Multi_pair_portfolio_router_v0.md`, `Multi_Pair_Portfolio_Router_Implementation_Spec.md`, `review_multi_pair_entry_selection.md`, `candidate-ranking-fix.patch` |
 
@@ -14,14 +14,25 @@
 
 ---
 
+## 0. Changes from v1.1
+
+1. **[confirm]** A flip still skips the new-entry quota, but must now pass the direction guard (6.4).
+2. **[confirm]** The persistence gate runs before exposure arbitration, rotation and truncation (5).
+3. **[confirm]** No new same-quote resolver; the direction guard covers it. Guard and bucket run in one pass (6.2).
+4. **[confirm]** `ROUTER_ENFORCE_CAP` removed; `ROUTER_FLIP_EXEMPT` added. Entry caps fail closed (7).
+5. **[confirm]** A missed decision cycle resets the persistence count (6.6).
+6. Corrections: D1, truncation formula, test B2, live profiles, audit fields, B4 placement.
+
+---
+
 ## 1. Background and Problem Definition
 
-The current entry decision logic in `fx_trade_bot_v685.py` already has the rudiments of "scan multiple pairs → compute score (`FINAL`) → rank → place orders in sequence", but it **lacks a unified, bounded, auditable final arbitration layer**. Specific defects (all verified in code):
+The current entry decision logic in `fx_trade_bot_v685.py` scans multiple pairs, computes `FINAL`, and places orders in list order, but **lacks a unified, bounded, auditable final arbitration layer**. It does not sort by `FINAL` until `candidate-ranking-fix.patch` is applied (the repo holds the patch file under `docs/`, not the change). Line numbers below are pre-patch.
 
 | No. | Defect | Location | Consequence |
 |---|---|---|---|
-| D1 | Execution loop does not consume `_rank_limit` | Computed at `fx_trade_bot_v685.py:4533`, loop at `:4604` iterates the full set with no `break` | The `FINAL` ranking only affects "which few to open first", not "how many to open"; almost the full quota is opened each run |
-| D2 | Candidates executed in scan order | Loop at `:4604` follows `all_candidates` list order | `MAX_OPEN/MAX_ENTRIES` may let weak signals take slots first |
+| D1 | `_rank_limit` is log-only | computed at `:4533`, loop at `:4604` | The loop is still bounded by `MAX_OPEN` and `MAX_ENTRIES`; the log figure matches that bound. The practical problem is D4 |
+| D2 | Candidates executed in scan order (no sort) | loop at `:4604` | `MAX_OPEN/MAX_ENTRIES` may let weak signals take slots first |
 | D3 | Currency conflict "whole-group clear" | `:4327-4359` | When two-way signals appear in the same quote group, both strong and weak candidates are discarded together, without keeping the highest-scoring compatible one |
 | D4 | Single-run quota pushed to 10 by run.env | `run.env:56` `MAX_ENTRIES=10` overrides the profile's 3 | Conflicts with the "select-best / throttle" goal |
 
@@ -36,7 +47,7 @@ The current entry decision logic in `fx_trade_bot_v685.py` already has the rudim
 ### 2.1 Goals
 1. **Single arbitration entry point**: after `all_candidates` is built → one pure function performs ranking + exposure arbitration + quota truncation, returning `(approved, rejected_with_reason, audit)`.
 2. **Decouple capacity from throttling**: `MAX_OPEN` (concurrent capacity, kept at 10, unchanged) ≠ `MAX_ENTRIES` (single-run new-entry quota).
-3. **Environment-based quota**: `live(profile 3) = 1`, `demo(profile 1/2) = 1~3`, controlled **statically by profile**, not passed on the CLI.
+3. **Environment-based quota**: any `--live` leg = 1, demo = 3, selected by the `--live` flag (see 7). `crontab.20261125` currently runs profiles 1 and 2 live.
 4. **Minimum entry persistence**: add `MIN_SIGNAL_PERSIST_BARS`; a candidate must appear for N consecutive decision cycles before a position can be opened (default off).
 5. **Auditable**: every candidate's selection / rejection has a structured reason.
 6. **Reversible**: all new behavior has env switches, defaulting to the old behavior.
@@ -64,7 +75,7 @@ Construction site `:4302-4316`, fixed 11-element fields:
 - `c[2] = pair` (e.g. `GBP_JPY`); `c[3] = oanda` (same as `pair`, OANDA native name); `c[4] = direction` (`BUY/SELL`).
 - **Tests must use the real 11-element schema**: the patch test used a 5-element pseudo-tuple (which passed using only `c[0]`/`c[3]`), but the real tuple has 11 fields, posing a schema-drift risk; this unit test must construct a real 11-element tuple.
 
-> **LIVE entry point confirmation (shell scripts verified)**: the only entry point for both live and demo is **`fx_trade_bot_v685.py`** (`clear_cd_and_run.sh:26`, `launch_dual_bot.sh:79`, `launch_fcv2_demo.sh:18`). `fx_trade_bot.py` is **legacy and not on the runtime path**. Therefore all changes and acceptance criteria in this document are **based solely on v685**; the patch touching both files is redundant — when implementing, change only v685 (to avoid editing dead code).
+> **LIVE entry point confirmation (shell scripts verified)**: the only entry point for both live and demo is **`fx_trade_bot_v685.py`** (`clear_cd_and_run.sh:26`, `launch_dual_bot.sh:79`, `launch_fcv2_demo.sh:18`). `fx_trade_bot.py` is **legacy and not on the runtime path**. Therefore all changes and acceptance criteria in this document are **based solely on v685**; the current patch changes only v685. Note that the `Dockerfile` CMD still runs `fx_trade_bot.py`; do not use that image for trading.
 
 ### 3.2 Key Runtime Containers
 | Symbol | Meaning | Location |
@@ -100,21 +111,20 @@ Construction site `:4302-4316`, fixed 11-element fields:
 ## 4. Target Architecture
 
 ### 4.1 Layering
-```
-utils/entry_arbitration.py      ← 纯核心（无 I/O、无副作用、可单测）
-    rank_candidates()           # 排序（已有补丁）
-    resolve_quote_conflicts()   # 合并 D3：同 quote 冲突保留最优
-    apply_currency_bucket()     # B2：币种计数上限
-    apply_direction_guard()     # D1：方向敞口守卫
-    truncate_to_cap()           # 名额截断（新）
-    reserve_rotation_slot()     # 轮换槽位归属（已有补丁）
-    arbitrate()                 # 单一入口：按固定顺序调用上述并返回 audit
 
-main()（fx_trade_bot_v685.py）  ← 薄编排（仅 Broker 副作用：平仓/下/挂单）
-    Step: 构建 all_candidates（现有，不动）
-    Step: arbitrate(all_candidates, open_pos, held_scores, cfg) -> approved/audit
-    Step: rotation（需 broker 平仓）→ reserve_rotation_slot → 再次 arbitrate
-    Step: 执行循环仅消费 approved（替换 :4604 的 all_candidates 遍历）
+```
+utils/entry_arbitration.py      <- pure core (no I/O, no side effects, unit-testable)
+    rank_candidates()           # sort (patch)
+    apply_persistence_gate()    # takes counts as input, returns updated counts
+    apply_exposure_limits()     # direction guard + currency bucket, one pass
+    truncate_to_cap()           # new entries only
+    reserve_rotation_slot()     # patch
+    arbitrate()                 # single entry point, returns approved / flips / rejected
+
+main() in fx_trade_bot_v685.py  <- thin orchestration (state file and broker side effects)
+    load persistence counts -> arbitrate() -> save counts once per cycle
+    rotation (broker close) -> re-run exposure limits -> reserve_rotation_slot
+    execution loop consumes approved flips, then approved new entries
 ```
 
 ### 4.2 Data Flow
@@ -122,7 +132,7 @@ main()（fx_trade_bot_v685.py）  ← 薄编排（仅 Broker 副作用：平仓/
 signal_eval_pairs ──► all_candidates ──► arbitrate() ──► approved（有界）
                                               │
                                               └──► audit（每候选入选/淘汰原因，落日志/JSONL）
-approved ──► exec loop（Top-K 硬约束，flip 不占新名额）──► open_oanda_order()
+approved ──► exec loop (Top-K hard limit; flips use no new-entry quota)──► open_oanda_order()
 ```
 
 ---
@@ -131,16 +141,15 @@ approved ──► exec loop（Top-K 硬约束，flip 不占新名额）──�
 
 > The order is the contract; inserting a "partial" filter anywhere else is prohibited.
 
-| Step | Name | Input | Output | Current state |
-|---|---|---|---|---|
-| S0 | Candidate collection | per-pair features | `all_candidates` | existing `:3577+` |
-| S1 | Ranking | `all_candidates` | descending by `FINAL` (stable, ties keep scan order) | added by patch |
-| S2 | Single-pair hard filter | — | data / whitelist / cooldown / already-held | existing `:3588-3644` |
-| S3 | Currency exposure arbitration | candidates + positions | de-duplicated candidates | **merges D3+B2+D1** |
-| S4 | Rotation | when full | close the weakest position, slot assigned to the triggerer | existing `:4465-4529`, reworked |
-| S5 | Quota truncation | candidates | `approved` (length ≤ cap) | **new** |
-| S6 | Minimum persistence gate | candidates | filter out candidates that have not reached the age | **new (default off)** |
-| S7 | Execution | `approved` | place orders | existing `:4604`, reworked to iterate only approved |
+| Step | Name | Rule | Current state |
+|---|---|---|---|
+| S0 | Per-pair hard filter and candidate collection | data / whitelist / cooldown / held | existing `:3577-3644` |
+| S1 | Ranking | descending `FINAL`, ties keep scan order | patch |
+| S2 | Persistence gate | counts updated for **every** candidate, then filtered | new, default off |
+| S3 | Exposure arbitration | flips first, then new entries | merges D3+B2+D1 |
+| S4 | Rotation | trigger must have survived S2 and S3; re-run S3 on post-eviction positions | existing `:4465-4529`, reworked |
+| S5 | Quota truncation | new entries only: `min(cap, free MAX_OPEN slots)` | new |
+| S6 | Execution | flips, then approved new entries | existing `:4604`, reworked |
 
 ---
 
@@ -152,21 +161,14 @@ approved ──► exec loop（Top-K 硬约束，flip 不占新名额）──�
 - Based on the patch `utils/candidate_ranking.py::rank_candidates`.
 
 ### 6.2 Currency Exposure Arbitration (S3) — Focus of This Iteration
-**Unified into three stages: "conflict resolution first, then count cap, then direction guard", all preserving the highest-scoring compatible candidate.**
+**One pass over candidates in descending `FINAL`. A candidate updates exposure only if it passes both checks.**
 
-**(a) Same-quote conflict (replaces D3 "whole-group clear")**
-- Old behavior: when both `BUY`/`SELL` appear in the same quote group → the whole group is deleted.
-- New behavior: for **opposite-direction** candidates within the same quote group, **keep the one with the highest `FINAL`**, mark the rest `REJECTED: QUOTE_DIR_CONFLICT`. Only when a direction within the group has **no** candidate that can pass subsequent validation does the whole group yield.
+1. **Direction guard** (signed base/quote exposure): opposite to existing or already-accepted exposure on a shared currency → `REJECTED: CCY_DIR_CONFLICT`. Held positions of unknown direction count as a conflict.
+2. **Currency bucket** (`MAX_PER_CURRENCY`, direction-agnostic): acceptance would push a currency above the limit → `REJECTED: CCY_BUCKET`.
 
-**(b) Currency bucket count cap (B2, direction-agnostic)**
-- Count = occurrences of held currencies + candidates already accepted this run; if the same pair is already held it is not counted again (a flip does not increase exposure).
-- Accept candidates one by one in descending `FINAL`; after acceptance, if any currency count `> MAX_PER_CURRENCY` → mark `REJECTED: CCY_BUCKET`.
+**Same-quote conflicts need no separate rule.** Opposite directions on one quote currency are opposite exposure, so the guard already keeps the higher-scoring one. With `ROUTER_CONFLICT_KEEP_BEST=1` and `CCY_DIR_GUARD=1`, skip the whole-group wipe. In every other combination the old wipe stays.
 
-**(c) Direction guard (D1, direction-aware)**
-- Based on the signed net exposure of base/quote: if a candidate's direction on some shared currency is opposite to the existing net exposure → mark `REJECTED: CCY_DIR_CONFLICT` (held currencies with unknown direction are conservatively treated as a conflict).
-- Priority: **direction conflict > count cap > same-quote conflict** (the stricter one is evaluated first, to avoid ambiguity).
-
-> All three stages **include existing positions** and **candidates already accepted this run** (eliminating the "this-run-only" bias).
+A single pass matters: with two separate passes, a candidate rejected by the second check can still have blocked others in the first.
 
 ### 6.3 Rotation Slot Ownership (S4)
 - Trigger condition (unchanged): `MAX_OPEN` is full, there exists an unheld candidate with `FINAL ≥ weakest holding FINAL + ROTATION_DELTA`, held ≥ `ROTATION_MIN_HOLD_BARS`, not deep-loss exempt.
@@ -175,7 +177,7 @@ approved ──► exec loop（Top-K 硬约束，flip 不占新名额）──�
 ### 6.4 Flip Quota Semantics (**Decided: does not consume new-entry quota**)
 
 **Mechanism explanation (why it does not consume)**
-- A flip is a **one-to-one reversal** of "close first, then open": after closing `USD_JPY LONG`, immediately open `USD_JPY SHORT`. For the portfolio, **the set and count of currencies are unchanged** (the exposure direction flips but the net structure stays the same), so it is fundamentally **not "adding a new position"** and should not consume the `MAX_ENTRIES` single-run new-entry quota.
+- A flip is a "close first, then open" reversal on the same pair. The number of positions is unchanged, so it should not consume the `MAX_ENTRIES` new-entry quota. **It does reverse signed currency exposure**, so it is not exempt from the direction guard. Example: holding `LONG USD_JPY` and `LONG EUR_JPY` (both short JPY), flipping `USD_JPY` to short leaves the book both long and short JPY.
 - If flips were counted against the quota, two side effects would arise: ① with `live cap=1`, a single flip would consume the round's **only quota**, squeezing out genuine new signals; ② a flip is a **risk-handling action** (actively reversing on trend reversal), and putting it into the same quota pool competing with "selecting the best new position" would throttle risk-control actions — contrary to the original intent of "prioritize risk control during trend reversals".
 - Relationship with `MAX_OPEN`: a flip is "one in, one out" occupying one slot, naturally not violating capacity ([`_flip_exec_plan` already accounts for the released slot using `open_pos_count - 1`](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L2537)).
 
@@ -185,23 +187,28 @@ approved ──► exec loop（Top-K 硬约束，flip 不占新名额）──�
 - Consequence: flips crowd out new-entry quota; with `live cap=1` no new position can be opened in that run.
 
 **Target semantics (decided, with three implementation constraints)**
-1. **The gate applies only to OPEN**: change the `max_entries` gate to evaluate only `_action == "OPEN"`; FLIP is **not** SKIPed because of it (the `MAX_OPEN` gate is retained, and it still goes through `_flip_exec_plan`'s "**confirm the reversing order is executable first, then close**" protection, preventing a naked short).
+1. **The quota gate applies only to OPEN (with `ROUTER_FLIP_EXEMPT=1`).** A flip is never SKIPped by `max_entries`. It keeps the `MAX_OPEN` gate and the "confirm the reverse can execute, then close" protection.
+
+   **Guard check for flips**: evaluate against positions with that pair's old direction removed. If it passes, record the new direction before evaluating later candidates. If it fails, do not close (see 12.2, item 5).
 2. **Separate counting**: add `flip_count_this_run` (**pure audit, does not participate in any cap**); change [`:4761`](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L4761)/[`:4778`](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L4778) to increment it; [`:4700`](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L4700) keeps incrementing `entries_this_run`. The cap check only looks at `entries_this_run >= cap`; a flip is **never blocked by the cap**.
 3. **Same-run ordering + churn warning**: process **FLIP before OPEN** within a run (risk-control actions are not crowded out by new-position selection); multiple FLIPs within a run have **no hard cap** (`FLIP_LOCK_HOURS=2` already throttles across runs), but the log prints a `flip_count` **count warning** to help detect churn during choppy periods.
 - Audit fields `was_flip` / `counts_toward_cap` are persisted (see Section 8), for post-hoc verification of whether the exemption is abused.
 
 ### 6.5 Single-Run Quota (S5)
-- `cap = MAX_ENTRIES if MAX_ENTRIES > 0 else MAX_OPEN`.
-- `approved = de-duplicated candidates[:cap]` (**hard truncation**; the execution loop iterates only `approved`).
+- `cap = MAX_ENTRIES` (always a positive number, see 7.2).
+- Split candidates into `flips` (pair already held) and `new`.
+- `approved_new = new[:max(0, min(cap, MAX_OPEN - open_positions))]`. Flips are not truncated.
+- The cap is **per run**. At one run every 15 minutes, live=1 still allows up to 10 positions in about 2.5 hours.
+
 - **Failure visibility (mandatory)**: if the top-ranked order fails, it must record `reason = ORDER_FAILED`, leave this run's quota **empty**, and emit a **Telegram / log warning** — it must not silently consume a round's quota with no action.
 - Fill-in rule (explicit): by default, truncated candidates are **not allowed** to fill in after a higher-scoring candidate's order fails (**winner-take-all**, avoiding "silent degradation"). If fill-in is enabled in the future, add a separate `ALLOW_FILL_IN=False` (**default off**), **not mixed into the cap logic**.
 
 ### 6.6 Minimum Persistence Gate (S6, default off)
 - Add env `MIN_SIGNAL_PERSIST_BARS` (integer, default `0`=off).
-- Semantics: each candidate must repeatedly appear within **N consecutive decision cycles** (same pair, same direction) before a position can be opened. The count is persisted to `logs/signal_persist_{profile}_{env}.json` (the provider reuses the existing state-file style, avoiding new local state files).
+- Semantics: the same pair and direction must appear in **N consecutive decision cycles** before a position can be opened. Count at most once per cycle. A missed or skipped cycle resets the count to 1; a restart between consecutive cycles does not. State file: `logs/signal_persist_{profile}_{env}.json`, excluded from log rotation.
 - Distinction from existing mechanisms (three boundaries, mutually non-substitutable): this gate is the **pre-entry "signal age"**; `ROTATION_MIN_HOLD_BARS=8` is **eviction-side holding protection**; `set_cooldown`/post-exit lock is **post-hoc** cooldown.
 - **Prior value (agreed)**: `N=2` (2×15m=30min confirmation window); first `shadow`-record without blocking.
-- **Implementation point 1 (persistence)**: the count **must be persisted to a state file** (following the `cooldown_state.json` approach), with the key containing **pair + direction**; a missed cron run/restart **must not zero it out or accumulate incorrectly**.
+- **Implementation point 1 (persistence)**: store pair, direction, count and last decision-cycle timestamp, following the `cooldown_state.json` approach.
 - **Implementation point 2 (accumulate samples in shadow first)**: during the shadow phase, **only record the count, do not block**; after accumulating enough samples (suggested **≥20 candidates blocked by the gate** compared against subsequent price action), then enable the default value.
 
 ### 6.7 Retained Items (unchanged)
@@ -223,12 +230,12 @@ Verify `launch_dual_bot.sh:123-131`: **the demo and live legs use the same `-p <
 ### 7.1 Changed Items
 | Item | Old | New | Scope | Rollback |
 |---|---|---|---|---|
-| `run.env:MAX_ENTRIES` | `10` | **delete this line** | global | restore the line |
-| `run.env:MAX_ENTRIES_LIVE` (new) | — | **1** | live leg | delete the line |
-| `run.env:MAX_ENTRIES_DEMO` (new) | — | **3** | demo leg | delete the line |
+| `run.env:MAX_ENTRIES` | `10` | **delete this line** | global | restore the line (read as a legacy fallback, see 7.2) |
+| `run.env:MAX_ENTRIES_LIVE` (new) | — | **1** | live leg | delete the line (code default 1) |
+| `run.env:MAX_ENTRIES_DEMO` (new) | — | **3** | demo leg | delete the line (code default 3) |
 | `clear_cd_and_run.sh`'s `--max-entries 10` | 10 | **delete this argument** | script | restore |
 | `MIN_SIGNAL_PERSIST_BARS` (new) | — | `0` (off) | global | set to 0 |
-| `ROUTER_ENFORCE_CAP` (new) | — | `0` (off = old behavior, loop does not truncate) | global | set to 0 |
+| `ROUTER_FLIP_EXEMPT` (new) | — | `0` (off = flips count toward the quota, as today) | global | set to 0 |
 
 > **Why delete `MAX_ENTRIES` from run.env**: it bumps the profile's 3 to 10, which is the root cause of D4.
 > **Why delete `clear_cd_and_run.sh`'s `--max-entries 10`**: CLI has the highest priority, and this argument in the script would **again** override it to 10; if it is not changed, all the preceding profile/env settings would be invalidated.
@@ -236,15 +243,19 @@ Verify `launch_dual_bot.sh:123-131`: **the demo and live legs use the same `-p <
 
 ### 7.2 Priority (revised)
 ```
-MAX_ENTRIES:  CLI(-m) > (MAX_ENTRIES_LIVE(=1) if --live else MAX_ENTRIES_DEMO(=3)) > MAX_OPEN
-MIN_SIGNAL_PERSIST_BARS:  run.env > config profile > 默认 0
-ROUTER_ENFORCE_CAP:       run.env > 默认 0
+MAX_ENTRIES:  CLI(--max-entries) > MAX_ENTRIES_LIVE|DEMO (by --live) > MAX_ENTRIES (legacy) > code default (live 1, demo 3)
+MIN_SIGNAL_PERSIST_BARS:  run.env > config profile > default 0
+ROUTER_FLIP_EXEMPT:       run.env > default 0
 ```
+
+No path falls back to `MAX_OPEN`, and a value of 0 or below is treated as unset.
+
+**Interim throttle without new code**: apply the ranking patch, set `MAX_ENTRIES=3` in `run.env`, and add `--max-entries 1` to the `--live` cron lines.
 
 ### 7.3 Startup Log Requirements (troubleshootability)
 At startup, the **effective value + source** of every quota-related quantity must be printed together (existing `MAX_OPEN`/`MIN_GAP` already do this; after `MAX_ENTRIES` is extended to `MAX_ENTRIES_LIVE/DEMO` it must be handled the same way), to avoid using the wrong config as the basis during troubleshooting:
 ```
-🔢 MAX_ENTRIES: <值> (source: <CLI -m | MAX_ENTRIES_LIVE | MAX_ENTRIES_DEMO | MAX_OPEN>)
+🔢 MAX_ENTRIES: <值> (source: <CLI | MAX_ENTRIES_LIVE | MAX_ENTRIES_DEMO | MAX_ENTRIES | default>)
 ```
 
 > **dry-run check**: after switching the `--live` axis, confirm that **DEMO=3 under `DRY_RUN=1` produces no real order side effects** (only prints the command, does not place orders).
@@ -264,7 +275,9 @@ One JSONL line per candidate (`logs/entry_arbitration_{profile}_{env}.jsonl`), f
 | `base_ccy` / `quote_ccy` | currency split |
 | `net_exposure_after` | if accepted, the multi-currency net exposure after acceptance |
 | `decision` | `APPROVED` / `REJECTED` |
-| `reject_reason` | `QUOTE_DIR_CONFLICT` / `CCY_BUCKET` / `CCY_DIR_CONFLICT` / `QUOTA_EXCEEDED` / `PERSIST_BARS_NOT_MET` / `STALE_GAP...` etc. |
+| `reject_reason` | `CCY_BUCKET` / `CCY_DIR_CONFLICT` / `QUOTE_DIR_CONFLICT` (old wipe only) / `QUOTA_EXCEEDED` / `PERSIST_BARS_NOT_MET` / `STRENGTH_MISSING` / `ORDER_FAILED` etc. |
+| `sl_pips` / `spread` | required by 2.2, persisted from Stage A |
+| `score_parts` | `S, R, G, A, X, M` |
 | `was_flip` | whether it is a flip (for cap-semantics verification) |
 | `counts_toward_cap` | whether it counts toward the single-run quota |
 | `quote_ts_ms` | quote timestamp (reserved for future snapshot alignment) |
@@ -277,17 +290,17 @@ One JSONL line per candidate (`logs/entry_arbitration_{profile}_{env}.jsonl`), f
 ### Stage A — Ranking and Quota Semantics (minimal reversible step)
 | Item | Content |
 |---|---|
-| Changes | land the patch `rank_candidates` + `reserve_rotation_slot`; change the execution loop to iterate only `approved`; `entries_this_run` increments only on OPEN |
+| Changes | apply the patch; quota split for flips (`ROUTER_FLIP_EXEMPT`) with the flip guard check; persist `sl_pips`, `spread`, `score_parts`; new env caps |
 | Files | `utils/entry_arbitration.py` (or reuse the patch's `utils/candidate_ranking.py`), `fx_trade_bot_v685.py`, `tests/` |
-| Switch | `ROUTER_ENFORCE_CAP` (default 0 = old behavior) |
-| Acceptance | see A1-A5 in 10 |
+| Switch | `ROUTER_FLIP_EXEMPT` (default 0). The ranking patch is a bug fix with no switch; revert the commit to roll back |
+| Acceptance | see A1-A6 in 10 |
 
 ### Stage B — Exposure Arbitration Convergence (D3 fix)
 | Item | Content |
 |---|---|
-| Changes | `resolve_quote_conflicts` replaces "whole-group clear"; B2/D1 migrate into the pure core, semantics unchanged |
+| Changes | one-pass guard + bucket in the pure core; skip the whole-group wipe under the switch; mark missing strength values invalid |
 | Switch | reuse `MAX_PER_CURRENCY` / `CCY_DIR_GUARD`; add `ROUTER_CONFLICT_KEEP_BEST` (default 0 = old whole-group clear) |
-| Acceptance | see B1-B4 in 10 |
+| Acceptance | see B1-B5 in 10 |
 
 ### Stage C — Minimum Persistence and Observation
 | Item | Content |
@@ -316,14 +329,16 @@ The repository has **pre-existing failing tests** (not introduced by this change
 - A1 Scanning `EUR_USD(52)`, `GBP_JPY(61)`, `AUD_JPY(88)` in ascending order → the ranking is `AUD_JPY, GBP_JPY, EUR_USD`.
 - A2 ties preserve scan order.
 - A3 with `cap=1` the execution path **opens only 1** (and it is the highest-scoring one).
-- A4 a flip candidate does **not consume** the `MAX_ENTRIES` quota; `OPEN` does.
-- A5 when a top-ranked candidate's order fails → by default **no fill-in** (the `approved` list is already truncated).
+- A4 with `ROUTER_FLIP_EXEMPT=1`, a flip does **not consume** the quota; `OPEN` does.
+- A5 when a top-ranked candidate's order fails → by default **no fill-in**.
+- A6 holding `LONG USD_JPY` and `LONG EUR_JPY`, a `USD_JPY` flip to SELL is rejected and the position is not closed.
 
 **B. Exposure arbitration**
-- B1 same-quote two-way signals → keep the highest score, mark the rest `QUOTE_DIR_CONFLICT`.
-- B2 when `SHORT EUR_JPY` already exists, a same-run `SHORT GBP_JPY` triggers `CCY_BUCKET` and is blocked (`MAX_PER_CURRENCY` takes effect).
+- B1 same-quote two-way signals with both switches on → keep the highest score, mark the other `CCY_DIR_CONFLICT`.
+- B2 with `MAX_PER_CURRENCY=3` and three held `SHORT` JPY crosses (`EUR_JPY`, `AUD_JPY`, `USD_JPY`), a `SHORT GBP_JPY` is rejected with `CCY_BUCKET`.
 - B3 when `LONG USD_JPY` already exists, `SHORT EUR_JPY` triggers `CCY_DIR_CONFLICT` (direction guard takes effect).
-- B4 when the strength value is missing: the candidate is marked invalid (not treated as a neutral 0), and a `reject_reason` is recorded.
+- B4 when a strength value is missing: the candidate is marked invalid (not treated as a neutral 0) with `STRENGTH_MISSING`. This changes the gap computation at candidate construction, not `calc_weighted_score`.
+- B5 a candidate rejected by the bucket does not block a later candidate through the direction guard.
 
 **C. Persistence**
 - C1 `MIN_SIGNAL_PERSIST_BARS=2`: first appearance in run 1 → not selected; reappearance in run 2 → selected.
@@ -336,8 +351,8 @@ The repository has **pre-existing failing tests** (not introduced by this change
 ---
 
 ## 11. Rollback Plan
-- All new behavior is controlled by env switches, defaulting to the old behavior; rollback requires only the single `run.env` file.
-- Stages A/B/C can each be rolled back independently (`ROUTER_ENFORCE_CAP=0`, `ROUTER_CONFLICT_KEEP_BEST=0`, `MIN_SIGNAL_PERSIST_BARS=0`).
+- New behavior is controlled by env switches, defaulting to the old behavior (exception: the ranking patch). Restoring old entry caps also means restoring the script and cron arguments.
+- Stages A/B/C can each be rolled back independently (`ROUTER_FLIP_EXEMPT=0`, `ROUTER_CONFLICT_KEEP_BEST=0`, `MIN_SIGNAL_PERSIST_BARS=0`).
 - Rollout order: first `shadow` (record only, no blocking) → small-size `live` verification → full.
 - Running the same account instance concurrently in live and demo is strictly prohibited.
 
@@ -356,10 +371,12 @@ The repository has **pre-existing failing tests** (not introduced by this change
 | R6 | SL/TP space, R:R, spread in ranking | **non-goal, deferred to the next iteration** | 2.2; first add `sl_pips` / `spread` persistence |
 
 ### 12.2 Still Pending
-1. **`USE_TOP_PAIRS_ONLY` double-counting of weight**: `gap` simultaneously enters ① the `build_top_pairs()` hard threshold (sorted by `gap_abs`) ② the consensus vote `strength_dir` ③ the FINAL term `S=|gap|/3.5×100×W_S`; within the pre-screened pool the gap has already been compressed into the same range by `min_gap`, so `S` has very low discriminative power yet still carries weight. **Recommended option A**: keep the pre-screening, set `W_S` to 0 or halve it in FINAL (`S` serves only as a threshold, not a discriminative term); the weight change goes behind a `run.env` switch that can default back to the old behavior. Alternative option B: remove pre-screening entirely, first empirically measure the full-pool fetch/scoring cost before switching. Whichever is chosen, the "note that it is not the whole market" in 6.7 must be retained.
+1. **`USE_TOP_PAIRS_ONLY` double-counting**: `gap` enters the pre-screen, the consensus vote and the `S` term. Option A: down-weight `S`. Option B: remove pre-screening after measuring full-pool cost. **Review recommendation: change neither yet.** The claim that `S` barely discriminates is untested (at a minimum gap of 0.93, `S` still ranges from about 27 to 100), and cutting `W_S` shifts `FINAL` against the conviction thresholds and `ROTATION_DELTA`. Log `score_parts` first.
 2. **`ROUTER_ORDER_LEGACY` legacy-order A/B switch**: whether to add one (for comparing new vs. old order). Low priority.
 3. **`_rank_limit` log field**: whether to keep it (as audit, no longer as the sole constraint).
-4. **Whether to clean up `fx_trade_bot.py` (legacy)**: recommend **changing only v685**, ignoring the old file.
+4. **Whether to clean up `fx_trade_bot.py` (legacy)**: recommend changing only v685, and repointing the `Dockerfile` CMD.
+5. **Flip rejected by the guard**: keep the old position (proposed), or close it without reversing?
+6. **Daily entry limit for live**: needed, given the cap is per run?
 
 ### 12.3 Observation Items (no code change, recorded in the shadow log)
 - **FINAL cross-pair comparability**: the premise for the descending `c[0]=-FINAL` ranking to hold is that `FINAL` is comparable across pairs; if the weight methodology drifts under different regimes, the ranking is still usable but its explanatory power decreases — just record it in the shadow log for observation; this iteration does not change code.
@@ -374,11 +391,11 @@ The repository has **pre-existing failing tests** (not introduced by this change
 | 1 | Form | Converge existing four stages into one arbiter | Agreed |
 | 2 | Full strength matrix | Not introduced | Agreed |
 | 3 | Max capacity | Keep 10 | Agreed |
-| 4 | Entries/run | live=1, demo=3 | Agreed |
+| 4 | Entries/run | live=1, demo=3 (per run) | Agreed |
 | 5 | Where | Environment axis (`MAX_ENTRIES_LIVE/DEMO` + `--live`), not profile/CLI | Agreed |
 | 6 | Min persist | Add `MIN_SIGNAL_PERSIST_BARS` (default off, prior N=2) | Agreed |
-| 7 | Flip quota | Does not consume new-entry quota | Agreed |
-| 8 | Conflict | Keep best compatible | Agreed |
+| 7 | Flip quota | Does not consume new-entry quota; still subject to the direction guard | Guard part: confirm |
+| 8 | Conflict | Keep best compatible, via the direction guard | Method: confirm |
 | 9 | Correlation (`HIGH_CORRELATION`) | Deferred, out of scope | Agreed |
 | 10 | Cost/RR in ranking | Non-goal, deferred to the next iteration | Agreed |
 | 11 | `USE_TOP_PAIRS_ONLY` Double-count | Option A (keep pre-screening + downweight S in FINAL) / B | Pending |
