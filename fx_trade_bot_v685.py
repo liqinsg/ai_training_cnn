@@ -349,6 +349,19 @@ if _env_max_open_raw is not None and _env_max_open_raw.strip():
     except ValueError:
         pass
 log.info(f"📐 MAX_OPEN: {MAX_OPEN} (source: {_max_open_source})")
+# 币种桶并发上限 (相关性敞口, 方案 B2). 同一币种(基础或计价)最多同时持有 N 仓.
+# 优先级: run.env MAX_PER_CURRENCY > 代码默认. 0 = 不限(旧行为, 可逆回滚).
+MAX_PER_CURRENCY = 0
+_env_mpc_raw = os.getenv("MAX_PER_CURRENCY")
+if _env_mpc_raw is not None and _env_mpc_raw.strip():
+    try:
+        MAX_PER_CURRENCY = int(float(_env_mpc_raw))
+    except ValueError:
+        pass
+log.info(
+    f"🧺 MAX_PER_CURRENCY: {MAX_PER_CURRENCY} "
+    f"({'unlimited' if MAX_PER_CURRENCY <= 0 else 'per-currency cap'})"
+)
 MAX_ENTRIES_THIS_RUN = P["MAX_ENTRIES_THIS_RUN"]
 MIN_CONVICTION = P["MIN_CONVICTION"]
 # Direction/rank gate. Priority: CLI (none exposed yet) > run.env MIN_GAP > PROFILE.
@@ -528,6 +541,38 @@ def _pips_to_price(entry, direction, pips, pip_value):
 
 def _price_to_pips(entry, tp_price, pip_value):
     return abs(tp_price - entry) / pip_value
+
+
+def _split_ccy(pair: str):
+    """Split a pair label into (base, quote) regardless of Yahoo/OANDA formatting."""
+    s = str(pair).replace("=X", "").replace("_", "").replace("/", "").replace("-", "")
+    return (s[:3], s[3:6]) if len(s) >= 6 else (s, "")
+
+
+def _usd_rate_from_pair_data(pair_data_map, ccy):
+    """USD value of 1 unit of ``ccy`` from already-fetched closes; ``None`` if unknown.
+
+    Observe-only helper for the sizing shadow ($ risk visibility). Best-effort:
+    it only reads pairs already in ``pair_data_map`` (no extra network calls) and
+    returns ``None`` on any missing/odd data so the caller can leave the field null.
+    """
+    if not ccy:
+        return None
+    if ccy == "USD":
+        return 1.0
+    for _p, _rec in (pair_data_map or {}).items():
+        try:
+            _px = float(_rec["df"].iloc[-1]["Close"])
+        except Exception:
+            continue
+        if _px <= 0:
+            continue
+        _b, _q = _split_ccy(_p)
+        if _b == ccy and _q == "USD":
+            return _px
+        if _b == "USD" and _q == ccy:
+            return 1.0 / _px
+    return None
 
 
 # ─── H1-TIMEFRAME DIRECTION GATE (D-Gate) ────────────────────────────────────
@@ -1503,13 +1548,15 @@ log.info(
     )
 )
 
-# ─── 动态 MAX_OPEN（波动率档驱动 · 仅 Profile 2）──────────────────────────────
+# ─── 动态 MAX_OPEN（波动率档驱动）───────────────────────────────────────────
 # 按全组合 ATR_pct 中位数的波动率档收紧**并发持仓上限**这一个旋钮：
 #   wide / extreme → base − 2（地板 MIN_OPEN=1）；narrow / normal / unknown → base。
 # 只改 MAX_OPEN，不动任何下单/仓位/信号逻辑；数据缺失一律回退 base。
-#   默认：Profile 2 = ON，其余 profile = OFF。
+#   默认：Profile 2 与 Profile 3 (LIVE) = ON，其余 profile = OFF。
+#   Owner 2026-12-28：扩展到 Profile 3，使 LIVE 在宽幅/极端波动档自动降并发，
+#   压降「趋势反转期满仓同时受冲击」的敞口（见 docs/LOTS_SIZING_AUDIT_20261228.md §5 B1）。
 #   可逆：OPT_MAX_OPEN_DYNAMIC=0/1 覆盖。
-MAX_OPEN_DYNAMIC = _opt("MAX_OPEN_DYNAMIC", PROFILE_ID == 2)
+MAX_OPEN_DYNAMIC = _opt("MAX_OPEN_DYNAMIC", PROFILE_ID in (2, 3))
 log.info(
     f"📐 MAX_OPEN DYNAMIC: {'ON' if MAX_OPEN_DYNAMIC else 'OFF'} "
     f"(profile={PROFILE_ID}, base={MAX_OPEN})"
@@ -1624,7 +1671,10 @@ if args.lots is not None:
     _lot_source = "CLI --lots"
 log.info(f"⚙️ Profile: {PROFILE_ID}")
 log.info(f"🔑 Account: {_account_source} → {OANDA_ACCOUNT_ID} [{_ENV_LABEL}]")
-log.info(f"📦 Lot size: {DEFAULT_LOT_SIZE}  (source: {_lot_source})")
+log.info(
+    f"📦 Lot size (base_lot): {DEFAULT_LOT_SIZE} units "
+    f"[OANDA units, NOT standard lots] (source: {_lot_source})"
+)
 
 # The minimum probability-factor rung is environment-specific.
 _MIN_LOT_KEY = "MIN_LOT_LIVE" if LIVE_MODE else "MIN_LOT_DEMO"
@@ -1779,6 +1829,15 @@ CONFIDENCE = cfg_bot("MC_BAND_PCT", 90) / 100.0
 REMOVE_COOLDOWN = cfg_bot("REMOVE_COOLDOWN", False)
 COOLDOWN_HOURS_AFTER_TP = cfg_bot("COOLDOWN_HOURS_AFTER_TP", 0.0)
 DIRECTION_FLIP_EXIT_ENABLED = cfg_bot("DIRECTION_FLIP_EXIT_ENABLED", True)
+# 方案 C2: DIRECTION_FLIP 反手后给该 pair 写一段短冷却, 抑制震荡反转期反复 flip 的
+# churn. 0 = 不冷却(旧行为). 优先级: run.env FLIP_LOCK_HOURS > 代码默认.
+FLIP_LOCK_HOURS = 0.0
+_env_flip_lock_raw = os.getenv("FLIP_LOCK_HOURS")
+if _env_flip_lock_raw is not None and _env_flip_lock_raw.strip():
+    try:
+        FLIP_LOCK_HOURS = float(_env_flip_lock_raw)
+    except ValueError:
+        pass
 COOLDOWN_SCOPE = os.environ.get("COOLDOWN_SCOPE", cfg_bot("COOLDOWN_SCOPE", "currency"))
 log.info(
     f"⏳ TP-COOLDOWN: hours={COOLDOWN_HOURS_AFTER_TP} "
@@ -3593,6 +3652,13 @@ def main():
 
         # ─── QUICK-FLIP + REVISE SL/TP for OWNED positions ───
         _flip_detail = None
+        # [方案 C2] 反手冷却窗口: 该 pair 近期已 flip 过则本轮不再反手(保留持仓),
+        # 同时覆盖 QUICK-FLIP 与 DIRECTION-FLIP 两条反手路径, 抑制震荡期 churn。
+        _flip_locked, _flip_lock_mins = (
+            is_post_exit_locked(oanda)
+            if (FLIP_LOCK_HOURS and FLIP_LOCK_HOURS > 0)
+            else (False, 0.0)
+        )
         if owned_trade:
             _open_side = owned_trade.get("direction", "")
             _entry = float(owned_trade["price"])
@@ -3611,7 +3677,11 @@ def main():
             )
             _flip_count = sum([_strength_flip, _mc_flip])
 
-            if _flip_count >= 2 and DIRECTION_FLIP_EXIT_ENABLED:
+            if (
+                _flip_count >= 2
+                and DIRECTION_FLIP_EXIT_ENABLED
+                and not _flip_locked
+            ):
                 _flip_detail = (
                     f"quick-flip: strength_flip={_strength_flip}, "
                     f"mc_flip={_mc_flip}, gap={gap:+.2f}, "
@@ -3800,7 +3870,12 @@ def main():
                 direction,
                 pair=pair,
             )
-            if DIRECTION_FLIP_EXIT_ENABLED and close_now and _flip_detail is None:
+            if (
+                DIRECTION_FLIP_EXIT_ENABLED
+                and close_now
+                and _flip_detail is None
+                and not _flip_locked
+            ):
                 # [WHIPSAW-FIX 2026-12-25] Defer the close — only close the owned
                 # position at execution, and only once the reverse is locally
                 # placeable. The old behaviour closed here immediately, then the
@@ -3812,6 +3887,11 @@ def main():
                 log.warning(
                     f"🔄 DIRECTION-FLIP PENDING {pair}: {close_detail} "
                     f"— deferred (at exec; close+reverse = 2 OANDA requests)"
+                )
+            elif _flip_locked and close_now:
+                log.info(
+                    f"❄️ {pair}: DIRECTION-FLIP suppressed — flip-lock active "
+                    f"(remaining={_flip_lock_mins}min), keeping existing position"
                 )
 
             # ─── 补仓 / 金字塔加仓（pyramiding · averaging-down）────────────────
@@ -4023,12 +4103,36 @@ def main():
             round(atr_val / pip_cache[pair] * cfg_bot("ATR_SL_MULT", 2.0), 1),
         )
         _rp_sl_pips_act = abs(current - sl_price) / pip_cache[pair]
+        # A2 · $ 风险可观测（只读 pair_data，不新增网络请求；缺失 → None）。
+        # pip_value_usd = 「每 unit 每 pip」的美元值；risk_usd = 本笔 SL 到位的美元风险。
+        _base_ccy, _quote_ccy = _split_ccy(pair)
+        _pip_in_quote = 0.01 if _quote_ccy == "JPY" else 0.0001
+        _quote_in_usd = _usd_rate_from_pair_data(pair_data, _quote_ccy)
+        _pip_value_usd = (
+            round(_pip_in_quote * _quote_in_usd, 8)
+            if _quote_in_usd is not None
+            else None
+        )
+        _signed_units = size_units if direction == "BUY" else -size_units
+        if _base_ccy == "JPY":
+            _jpy_net_units = _signed_units
+        elif _quote_ccy == "JPY":
+            _jpy_net_units = -_signed_units
+        else:
+            _jpy_net_units = 0
+        _risk_usd = (
+            round(size_units * _rp_sl_pips_act * _pip_value_usd, 4)
+            if _pip_value_usd is not None
+            else None
+        )
         _rp = compute_risk_parity(
             size_units=size_units,
             sl_pips_act=_rp_sl_pips_act,
             ref_pips=_rp_planned_sl_pips,
             min_lot=PROB_ZONE_CFG.get("MIN_LOT", 1),
             f_lo=cfg_bot("RP_F_LO", 0.25),
+            pip_value_usd=_pip_value_usd,
+            jpy_net_units=_jpy_net_units,
         )
         log_sizing_shadow(
             {
@@ -4052,6 +4156,7 @@ def main():
                 "would_reject": bool(_rp["would_reject"]),
                 "pip_value_usd": _rp["pip_value_usd"],
                 "jpy_net_units": _rp["jpy_net_units"],
+                "risk_usd": _risk_usd,
                 "applied": bool(RISK_PARITY_SIZING),
             }
         )
@@ -4240,6 +4345,42 @@ def main():
             f"⚔️  After conflict resolution: {len(all_candidates)}/{before} remain "
             f"({before - len(all_candidates)} skipped)"
         )
+
+    # ─── 方案 B2 · 币种桶并发上限 (相关性敞口控制) ──────────────────────────────
+    # 同一币种(无论作基础或计价)最多同时持有 MAX_PER_CURRENCY 仓 (0 = 不限/旧行为)。
+    # 计数 = 当前已持仓 + 本轮接受的候选; 候选按 FINAL 从高到低依次纳入, 纳入后若
+    # 使任一币种超上限则跳过该候选(保留更强者)。已持仓 pair 的候选(反手/重复)不额外
+    # 计入 —— 该 pair 的币种敞口已由持仓占位, 反手仅改方向、不改币种敞口。
+    # 目的: 抑制「同币种多仓(如 4×JPY)反转时同向同亏」的结构性风险(见 F10)。
+    if MAX_PER_CURRENCY and MAX_PER_CURRENCY > 0:
+        _ccy_count = defaultdict(int)
+        for _o, _is_open in open_pos_by_oanda.items():
+            if not _is_open:
+                continue
+            _cp = str(_o).split("_")
+            if len(_cp) >= 2:
+                _ccy_count[_cp[0]] += 1
+                _ccy_count[_cp[1]] += 1
+        _rejected = set()
+        # 元组首元素为 -FINAL, 故升序 == FINAL 降序(先纳入更强者)
+        for _c in sorted(all_candidates, key=lambda c: c[0]):
+            _o, _p = _c[3], _c[2]
+            if open_pos_by_oanda.get(_o, False):
+                continue  # 已持仓 pair: 币种敞口不变, 不额外计入
+            _base, _quote = pair_parts[_p]
+            if any(_ccy_count[_x] + 1 > MAX_PER_CURRENCY for _x in (_base, _quote)):
+                _rejected.add(id(_c))
+                continue
+            _ccy_count[_base] += 1
+            _ccy_count[_quote] += 1
+        if _rejected:
+            _before_ccy = len(all_candidates)
+            all_candidates = [c for c in all_candidates if id(c) not in _rejected]
+            log.info(
+                f"🧺 CCY-BUCKET (max {MAX_PER_CURRENCY}/ccy): "
+                f"{len(all_candidates)}/{_before_ccy} remain "
+                f"({_before_ccy - len(all_candidates)} skipped)"
+            )
 
     # ─── 方案 C1 · 跨对轮换 (Evict-Weakest Rotation) ────────────────────────────
     # MAX_OPEN 占满时, 若存在一个未持仓候选的 FINAL 比当前"最弱持仓"高出
@@ -4442,6 +4583,12 @@ def main():
             # Harmless here (this pair's reverse is placed in THIS iteration), but
             # keeps the "every successful close ⇒ closed_this_run" invariant true.
             closed_this_run.add(oanda)
+            # [方案 C2] 反手已提交: 给该 pair 写一段短冷却, 冷却期内不再 flip(见信号
+            # 阶段 FLIP_LOCK_HOURS 检查) —— 抑制震荡反转期的反复反手 churn。
+            if FLIP_LOCK_HOURS and FLIP_LOCK_HOURS > 0:
+                set_post_exit_lock(
+                    oanda, hours=FLIP_LOCK_HOURS, label="direction-flip"
+                )
             trade_lines[pair] = (
                 f"📤 {pair} closed on opposite signal\n└─ {_flip_detail}"
             )
