@@ -254,3 +254,24 @@ def persistence_gate_blocks(count, min_bars, *, is_flip, shadow):
     if int(count) >= int(min_bars):
         return False
     return not shadow
+
+
+def post_flip_position_on_book(status, *, query_ok):
+    """Must the ORIGINAL position stay on the local book after a failed flip? (§6.4)
+
+    Conservative by construction — anything short of a *conclusive flat* keeps the
+    position, so S3/S5/S6 never validate a conflicting new entry against a stale
+    snapshot:
+
+    * the query RAISED (``query_ok=False``) → keep;
+    * an inconclusive status (``ERROR`` — neither ``OPEN`` nor the flat sentinel
+      ``NONE``) → keep;
+    * a genuinely flat result (``NONE``) → release.
+
+    ``status`` may be a ``PositionStatus`` member (uses ``.name``) or a raw
+    string; only the flat sentinel ``"NONE"`` (case-insensitive) releases.
+    """
+    if not query_ok:
+        return True
+    name = getattr(status, "name", None) or str(status)
+    return str(name).strip().upper() != "NONE"

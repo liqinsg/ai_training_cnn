@@ -36,7 +36,11 @@ Run:  python -m pytest tests/test_entry_arbitration.py -q
 """
 
 import ast
+import fcntl
+import json
 import logging
+import os
+from enum import Enum
 from pathlib import Path
 
 from utils.candidate_ranking import rank_candidates
@@ -46,6 +50,7 @@ from utils.entry_arbitration import (
     flip_direction_ok,
     net_ccy_signs,
     persistence_gate_blocks,
+    post_flip_position_on_book,
     rotation_slot_available,
     strength_gap,
     truncate_to_cap,
@@ -58,18 +63,26 @@ SRC = BOT.read_text(encoding="utf-8")
 _BOT_HELPERS = {"_flip_exec_plan"}
 
 
-def _load_bot_helpers(names):
+def _load_bot_helpers(names, extra_ns=None):
     """Compile ONLY the named bot functions in isolation (no config/API fires)."""
     tree = ast.parse(SRC)
     body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
     assert {n.name for n in body} == set(names), "helper(s) missing from bot source"
     ns = {"log": logging.getLogger("tests.entry_arbitration")}
+    if extra_ns:
+        ns.update(extra_ns)
     exec(compile(ast.Module(body=body, type_ignores=[]), str(BOT), "exec"), ns)
     return ns
 
 
 _H = _load_bot_helpers(_BOT_HELPERS)
 flip_exec_plan = _H["_flip_exec_plan"]
+
+# Signal-persist I/O, loaded in isolation so the dual-leg merge can be exercised.
+_PERSIST = _load_bot_helpers(
+    {"_load_signal_persist", "_save_signal_persist"},
+    {"json": json, "os": os, "fcntl": fcntl},
+)
 
 
 def _cand(final, pair, direction="BUY", oanda=None):
@@ -426,12 +439,49 @@ def test_d2_audit_rows_carry_all_fields():
         "base_ccy", "quote_ccy", "net_exposure_after", "decision", "reject_reason",
         "sl_pips", "spread", "score_parts", "was_flip", "counts_toward_cap",
         "quote_ts_ms", "order_result",
+        # D2 (2026-12-29 review): environment/account disambiguation + the
+        # Stage-C persistence evidence and switch values needed to recompute the
+        # arrest / misfire analysis offline.
+        "env", "account_id", "persist_count", "would_block",
+        "persist_bars", "persist_shadow", "ccy_dir_guard", "router_flip_exempt",
+        "max_entries",
     }
     for field in required:
         assert f'"{field}"' in SRC, f"audit field missing from bot source: {field}"
     # `net_exposure_after` must be a per-candidate counterfactual vs the PRE-run
     # book (fix 2026-12-29), not the post-run book re-added.
     assert "_pre_run_open" in SRC and "_pre_run_dir" in SRC
+    # `quote_ts_ms` must carry a real timestamp, not the old hard-coded None.
+    assert '"quote_ts_ms": _quote_ts_by_pair' in SRC
+    assert "_quote_ts_ms = None" in SRC  # graceful fallback path exists too
+
+
+# ── dual-leg (demo + live) simultaneity: the unified file must lose no counters ─
+
+def test_signal_persist_merge_keeps_both_environments(tmp_path):
+    # PATH UNIFICATION keeps ONE `signal_persist_{profile}.json` shared by both
+    # legs, so demo and live run simultaneously against the same file. A plain
+    # load→modify→save would let each leg clobber the other's bucket.
+    save = _PERSIST["_save_signal_persist"]
+    load = _PERSIST["_load_signal_persist"]
+    path = tmp_path / "signal_persist_p3.json"
+    save(path, "demo", {"EUR_USD|BUY": {"count": 3}})
+    save(path, "live", {"GBP_USD|SELL": {"count": 1}})
+    state = load(path)
+    assert state["demo"]["EUR_USD|BUY"]["count"] == 3
+    assert state["live"]["GBP_USD|SELL"]["count"] == 1
+    # A second demo write updates ONLY demo and still preserves live.
+    save(path, "demo", {"EUR_USD|BUY": {"count": 4}})
+    state = load(path)
+    assert state["demo"]["EUR_USD|BUY"]["count"] == 4
+    assert state["live"]["GBP_USD|SELL"]["count"] == 1
+
+
+def test_signal_persist_save_is_locked_and_atomic():
+    # Cross-process safety comes from an exclusive flock + tmp+replace (the same
+    # F7 pattern as `_save_scale_out_state`); a bare json.dump would race the legs.
+    assert "fcntl.flock" in SRC and "LOCK_EX" in SRC
+    assert "_save_signal_persist(_persist_path, _ENV_SUFFIX, _persist_state)" in SRC
 
 
 # ── F1 — rotation never evicts a pair flipped this run ───────────────────────
@@ -450,14 +500,38 @@ def test_f1_rotation_excludes_just_flipped_pairs():
     ), "rotation must draw the weakest holding from a filtered pool"
 
 
-# ── F2 — a failed post-flip position query stays conservative ────────────────
+# ── F2 — a failed / inconclusive post-flip query keeps the original position ──
 
-def test_f2_failed_post_flip_query_keeps_original_position():
-    # A query exception must NOT be folded into "position closed" — it must keep
-    # the original position on the book so S3/S5/S6 never pass a conflicting new
-    # entry on a stale snapshot (§6.4 约束 3).
-    assert "_query_ok" in SRC
-    assert "not _query_ok" in SRC
+def test_f2_inconclusive_query_keeps_original_position():
+    # A query that RAISED (query_ok=False) must NOT be folded into "position
+    # closed" — keep the original position so S3/S5/S6 never pass a conflicting
+    # new entry on a stale snapshot (§6.4 约束 3).
+    assert post_flip_position_on_book(None, query_ok=False) is True
+    # `get_open_position` RETURNS ERROR on failure (it does not raise) — that is
+    # the real bug this fix closes: ERROR means "unknown", never "flat".
+    assert post_flip_position_on_book("ERROR", query_ok=True) is True
+    # Only a conclusive flat result releases the position.
+    assert post_flip_position_on_book("NONE", query_ok=True) is False
+    # OPEN obviously stays on the book.
+    assert post_flip_position_on_book("OPEN", query_ok=True) is True
+
+
+def test_f2_accepts_positionstatus_enum():
+    class PositionStatus(Enum):
+        OPEN = "open"
+        NONE = "none"
+        ERROR = "error"
+
+    assert post_flip_position_on_book(PositionStatus.OPEN, query_ok=True) is True
+    assert post_flip_position_on_book(PositionStatus.ERROR, query_ok=True) is True
+    assert post_flip_position_on_book(PositionStatus.NONE, query_ok=True) is False
+
+
+def test_f2_bot_uses_conservative_helper_not_open_equality():
+    # The bot must route the post-flip book decision through the helper; the old
+    # `_still == PositionStatus.OPEN` comparison folded ERROR into "flat".
+    assert "post_flip_position_on_book(" in SRC
+    assert "_still == PositionStatus.OPEN" not in SRC
 
 
 if __name__ == "__main__":  # pragma: no cover

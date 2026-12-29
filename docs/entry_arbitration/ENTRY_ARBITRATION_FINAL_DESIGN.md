@@ -301,7 +301,11 @@ ROUTER_CONFLICT_KEEP_BEST: run.env > 默认 0
 | `score_parts` | `S, R, G, A, X, M` |
 | `was_flip` | 是否反手（用于 cap 语义核验） |
 | `counts_toward_cap` | 是否计入单轮名额 |
-| `quote_ts_ms` | 行情时间戳（未来快照对齐预留） |
+| `quote_ts_ms` | 本候选报价快照时间（ms）——优先取实时报价时刻，回退取最后已收盘 K 线开盘时间（不再恒为 `null`） |
+| `persist_count` / `would_block` | Stage C 持续期证据：本轮该 `pair`/`direction` 的连续周期计数 / 若强制拦截是否会被拦（候选在 strength 处即被弃时为 `null`） |
+| `persist_bars` / `persist_shadow` | 生成该行的开关取值（`MIN_SIGNAL_PERSIST_BARS` / `MIN_SIGNAL_PERSIST_SHADOW`） |
+| `ccy_dir_guard` / `router_flip_exempt` | 生成该行的开关取值（`CCY_DIR_GUARD` / `ROUTER_FLIP_EXEMPT`） |
+| `max_entries` | 本轮单轮名额（`MAX_ENTRIES`）——用于离线复算截断 |
 | `order_result` | `OK` / `FAILED` / `DRY_RUN` / `SKIP`（执行回填） |
 
 ---
@@ -337,7 +341,9 @@ ROUTER_CONFLICT_KEEP_BEST: run.env > 默认 0
 - **误杀率**（被拦但事后为赢的比例）——尤其 B2/D1 在震荡期可能误挡新仓；
 - **反手豁免影响** = 放行新开数在开启/关闭 flip 豁免下的差异。
 
-**落盘（`MIN_SIGNAL_PERSIST_BARS` 闸门，实仓与影子解耦）**：只要 `MIN_SIGNAL_PERSIST_BARS>0`，每个候选一行写入 `logs/persist_shadow_{profile}.jsonl`，字段 `ts / cycle_ts / env / account_id / pair / oanda / direction / final / count / min_bars / is_flip / would_block / enforced`。该落盘**与 `MIN_SIGNAL_PERSIST_SHADOW` 无关**（后者只决定 `would_block` 是否变成 `enforced`），故可"**实仓拦截 + 影子明细**"同时进行：
+**落盘（`MIN_SIGNAL_PERSIST_BARS` 闸门，实仓与影子解耦）**：只要 `MIN_SIGNAL_PERSIST_BARS>0`，每个候选一行写入 `logs/persist_shadow_{profile}.jsonl`（与 audit 同为 **append-only 单文件**，demo/live 两腿并发追加、由行内 `env` 区分），字段 `ts / cycle_ts / env / account_id / pair / oanda / direction / final / count / min_bars / shadow / is_flip / would_block / enforced`。该落盘**与 `MIN_SIGNAL_PERSIST_SHADOW` 无关**（后者只决定 `would_block` 是否变成 `enforced`），故可"**实仓拦截 + 影子明细**"同时进行：
+
+> **两腿同时运行（demo + live + shadow）**：持续期计数状态 `logs/signal_persist_{profile}.json` 仍为**单文件**（PATH UNIFICATION），但 demo/live 的计数各存 `env` 子键；保存走 **`flock` 独占锁 + `tmp`+`os.replace` 的 merge-on-save**（只替换本 env 子键，不覆盖另一腿），故两腿同一时刻运行不会互相覆盖计数（与 `_save_scale_out_state` 同一 F7 模式）。
 - **拦截率** = `Σenforced / 总行数`（本闸门口径）；
 - **误杀率 / 被拦候选事后胜率** = 取 `would_block=true` 的行 join 未来 N bar 价格离线计算。
 

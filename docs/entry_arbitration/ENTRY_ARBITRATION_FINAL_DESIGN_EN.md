@@ -304,7 +304,11 @@ One JSONL line per candidate (`logs/entry_arbitration_{profile}.jsonl`; demo/liv
 | `score_parts` | `S, R, G, A, X, M` |
 | `was_flip` | whether it is a flip (for cap-semantics verification) |
 | `counts_toward_cap` | whether it counts toward the single-run quota |
-| `quote_ts_ms` | quote timestamp (reserved for future snapshot alignment) |
+| `quote_ts_ms` | quote snapshot time for this candidate (ms) — the live quote time when available, else the last closed bar's open time (no longer always `null`) |
+| `persist_count` / `would_block` | Stage C persistence evidence: this run's consecutive-cycle count for the `pair`/`direction` / whether it would be blocked under forced enforcement (`null` when the candidate was dropped at the strength gate) |
+| `persist_bars` / `persist_shadow` | the switch values that produced this row (`MIN_SIGNAL_PERSIST_BARS` / `MIN_SIGNAL_PERSIST_SHADOW`) |
+| `ccy_dir_guard` / `router_flip_exempt` | the switch values that produced this row (`CCY_DIR_GUARD` / `ROUTER_FLIP_EXEMPT`) |
+| `max_entries` | single-run quota for this run (`MAX_ENTRIES`) — for offline recomputation of the truncation |
 | `order_result` | `OK` / `FAILED` / `DRY_RUN` / `SKIP` (filled back at execution) |
 
 ---
@@ -340,7 +344,9 @@ Merely "producing comparison logs" is not enough to judge good or bad; metrics m
 - **False-kill rate** (proportion blocked but post-hoc winners) — especially B2/D1 may wrongly block new positions during choppy periods;
 - **Flip-exemption impact** = the difference in the number of new entries let through with the flip exemption on/off.
 
-**Persistence (`MIN_SIGNAL_PERSIST_BARS` gate; enforce and shadow are decoupled)**: whenever `MIN_SIGNAL_PERSIST_BARS>0`, one line per candidate is written to `logs/persist_shadow_{profile}.jsonl` with fields `ts / cycle_ts / env / account_id / pair / oanda / direction / final / count / min_bars / is_flip / would_block / enforced`. This persistence is **independent of `MIN_SIGNAL_PERSIST_SHADOW`** (which only decides whether `would_block` becomes `enforced`), so "**live enforcement + shadow detail**" can run simultaneously:
+**Persistence (`MIN_SIGNAL_PERSIST_BARS` gate; enforce and shadow are decoupled)**: whenever `MIN_SIGNAL_PERSIST_BARS>0`, one line per candidate is written to `logs/persist_shadow_{profile}.jsonl` (**append-only single file**, like the audit; both demo/live legs append concurrently and the in-row `env` distinguishes them) with fields `ts / cycle_ts / env / account_id / pair / oanda / direction / final / count / min_bars / shadow / is_flip / would_block / enforced`. This persistence is **independent of `MIN_SIGNAL_PERSIST_SHADOW`** (which only decides whether `would_block` becomes `enforced`), so "**live enforcement + shadow detail**" can run simultaneously:
+
+> **Both legs at once (demo + live + shadow)**: the persistence-counter state `logs/signal_persist_{profile}.json` is still a **single file** (PATH UNIFICATION), but demo/live counters live in separate `env` sub-keys; saving uses a **`flock` exclusive lock + `tmp`+`os.replace` merge-on-save** (replacing only this env's sub-key, never the other leg's), so the two legs running at the same instant cannot overwrite each other's counters (the same F7 pattern as `_save_scale_out_state`).
 - **Rejection rate** = `Σenforced / total rows` (this gate's basis);
 - **False-kill rate / post-hoc win rate of blocked candidates** = take the `would_block=true` rows and join them to future N-bar prices offline.
 

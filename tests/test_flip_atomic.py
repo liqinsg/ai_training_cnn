@@ -188,6 +188,26 @@ def test_recovery_fails_on_exception_but_never_raises():
     assert "RuntimeError" in detail
 
 
+def test_recovery_fails_when_position_check_raises():
+    """F2: an inconclusive position check (query ERROR) must NEVER be treated as
+    "flat" — otherwise recovery opens a DUPLICATE while the original is still
+    open. The check must raise, so recovery ends in a loud FAILED and NO restore
+    order is sent (the bot's `_pos_open` raises on PositionStatus.ERROR)."""
+    opened = []
+
+    def _boom():
+        raise RuntimeError("position query ERROR — cannot prove flat")
+
+    outcome, detail = attempt_flip_recovery(
+        {"direction": "BUY", "units": 1000, "sl": None, "tp": None, "trade_id": 1},
+        get_position_fn=_boom,
+        open_fn=lambda spec: opened.append(spec) or {"status": "OK"},
+    )
+    assert outcome == "FAILED"
+    assert "position recheck failed" in detail
+    assert opened == [], "no restore order may be sent on an inconclusive check"
+
+
 def test_recovery_fails_without_spec():
     outcome, _ = attempt_flip_recovery(
         None, get_position_fn=lambda: False, open_fn=lambda s: {"status": "OK"}

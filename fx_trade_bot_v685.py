@@ -11,6 +11,7 @@ import re
 import sys
 import os
 import time
+import fcntl
 
 from utils.logging_utils import get_logger
 import argparse
@@ -81,6 +82,7 @@ from utils.entry_arbitration import (
     flip_direction_ok,
     net_ccy_signs,
     persistence_gate_blocks,
+    post_flip_position_on_book,
     rotation_slot_available,
     strength_gap,
     truncate_to_cap,
@@ -2740,14 +2742,31 @@ def _load_signal_persist(path):
         return {}
 
 
-def _save_signal_persist(path, state):
-    """Atomically persist the signal-age counters. Best-effort — never raises."""
+def _save_signal_persist(path, env, env_state):
+    """Merge ONE environment's counters into the shared signal-persist file.
+
+    PATH UNIFICATION keeps a single ``signal_persist_{profile}.json`` for both
+    legs, so demo and live run simultaneously against the same file. A plain
+    load→modify→save lets the two legs clobber each other's counters, so we
+    re-read the file under an exclusive flock and replace only OUR env sub-key
+    (same F7 pattern as ``_save_scale_out_state``: flock + tmp + os.replace).
+    Best-effort — never raises.
+    """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        _tmp = path.with_suffix(path.suffix + ".tmp")
-        with open(_tmp, "w", encoding="utf-8") as _f:
-            json.dump(state, _f, ensure_ascii=False, indent=2)
-        os.replace(_tmp, path)
+        with open(path.with_suffix(path.suffix + ".lock"), "w", encoding="utf-8") as _lk:
+            fcntl.flock(_lk, fcntl.LOCK_EX)
+            try:
+                _current = _load_signal_persist(path)
+                if not isinstance(_current, dict):
+                    _current = {}
+                _current[str(env)] = env_state
+                _tmp = path.with_suffix(path.suffix + ".tmp")
+                with open(_tmp, "w", encoding="utf-8") as _f:
+                    json.dump(_current, _f, ensure_ascii=False, indent=2)
+                os.replace(_tmp, path)
+            finally:
+                fcntl.flock(_lk, fcntl.LOCK_UN)
     except Exception as e:
         log.warning(f"⚠️ signal-persist save failed ({type(e).__name__}): {e}")
 
@@ -3739,6 +3758,9 @@ def main():
     # [Stage A · §8] pair -> {sl_pips, spread, score_parts} for the entry-arbitration
     # audit JSONL (sl_pips/spread/score_parts are not part of the 11-element tuple).
     _score_parts_by_pair = {}
+    # [Stage A · §8] pair -> quote timestamp (epoch ms) used for this candidate, so
+    # the audit `quote_ts_ms` field is a real snapshot-alignment value, not null.
+    _quote_ts_by_pair = {}
     held_scores = {}  # oanda -> owned-position rotation snapshot (方案 C1)
     # [WHIPSAW-FIX 2026-12-25] oanda -> flip close detail. Flip exits
     # (QUICK-FLIP / DIRECTION-FLIP) are DEFERRED: the owned position is only
@@ -3801,11 +3823,18 @@ def main():
             if prices and "bid" in prices and "ask" in prices:
                 current = prices["bid"]
                 spread_pips = abs(prices["ask"] - prices["bid"]) / pip_cache[pair]
+                _quote_ts_ms = int(time.time() * 1000)
             else:
                 raise ValueError()
         except Exception:
             current = float(pair_data[pair]["df"].iloc[-1]["Close"])
             spread_pips = 1.0
+            try:
+                # 最后已收盘 K 线的开盘时间 (DatetimeIndex) 作为快照对齐时间。
+                _quote_ts_ms = int(pair_data[pair]["df"].index[-1].timestamp() * 1000)
+            except Exception:
+                _quote_ts_ms = None
+        _quote_ts_by_pair[pair] = _quote_ts_ms
 
         base, quote = pair_parts[pair]
         # [Stage B · B4] 缺失强弱值 = 未知, 绝不当中性 0.0 → 候选无效, 落 STRENGTH_MISSING.
@@ -4533,6 +4562,7 @@ def main():
     _arb_candidates = list(all_candidates)
     _arb_rank = {id(c): i for i, c in enumerate(all_candidates, 1)}
     _arb_reason = {}
+    _s2_info = {}  # (pair, direction) -> {count, would_block, enforced}; populated by S2
 
     # ─── S2 · 最短持续期闸门 (Stage C, 默认关) ────────────────────────────────
     # 设计 §6.6: 同 pair/同方向须连续 MIN_SIGNAL_PERSIST_BARS 个决策周期出现方可开仓;
@@ -4545,8 +4575,13 @@ def main():
         _cycle_ts = int(time.time() // _step_s) * _step_s
         _shadow_ts = datetime.now(timezone.utc).isoformat()
         _persist_path = _signal_persist_path(LOGS_DIR, PROFILE_LABEL)
+        # 统一文件 + env 分桶: 文件仍只带 profile 后缀(PATH UNIFICATION), demo/live
+        # 的计数各自存在 env 子键下 —— 两腿同时运行时不互相覆盖对方的持久化计数。
+        _persist_all = _load_signal_persist(_persist_path)
+        if not isinstance(_persist_all, dict):
+            _persist_all = {}
         _persist_state = advance_persistence(
-            _load_signal_persist(_persist_path),
+            _persist_all.get(_ENV_SUFFIX, {}) if isinstance(_persist_all.get(_ENV_SUFFIX), dict) else {},
             [(c[2], c[4]) for c in all_candidates],
             cycle_ts=_cycle_ts,
             step_seconds=_step_s,
@@ -4564,6 +4599,11 @@ def main():
                 _cnt, MIN_SIGNAL_PERSIST_BARS, is_flip=_is_flip,
                 shadow=MIN_SIGNAL_PERSIST_SHADOW,
             )
+            _s2_info[(_c[2], _c[4])] = {
+                "count": _cnt,
+                "would_block": _would_block,
+                "enforced": _blocked,
+            }
             # §9.1 影子明细: 每候选一行, 与 enforce 解耦 —— 拦截率 = enforced/rows,
             # 误杀率/被拦事后胜率由 would_block 行 join 未来价格离线计算.
             _shadow_rows.append(
@@ -4578,6 +4618,7 @@ def main():
                     "final": round(float(_c[1]), 4),
                     "count": _cnt,
                     "min_bars": MIN_SIGNAL_PERSIST_BARS,
+                    "shadow": MIN_SIGNAL_PERSIST_SHADOW,
                     "is_flip": _is_flip,
                     "would_block": _would_block,
                     "enforced": _blocked,
@@ -4598,7 +4639,10 @@ def main():
                 )
             _kept_s2.append(_c)
         all_candidates = _kept_s2
-        _save_signal_persist(_persist_path, _persist_state)
+        # Merge-on-save under an exclusive flock: the demo and live legs share
+        # ONE file (PATH UNIFICATION), so we must not clobber the other env's
+        # counters when both run at the same instant.
+        _save_signal_persist(_persist_path, _ENV_SUFFIX, _persist_state)
         _write_persist_shadow(_persist_shadow_path(LOGS_DIR, PROFILE_LABEL), _shadow_rows)
         log.info(
             f"⏳ S2 PERSIST: {len(all_candidates)}/{_before_s2} remain "
@@ -4731,6 +4775,12 @@ def main():
     def _flip_recover(pair, oanda_inst, spec, err_detail):
         def _pos_open():
             _st, _p = get_open_position(api, OANDA_ACCOUNT_ID, oanda_inst)
+            # F2 修复: ERROR 是「查询失败」而非「无仓」, 绝不能当成可恢复(会开出
+            # 重复单)。抛异常 → _attempt_flip_recovery 归为 FAILED → 强告警走人工复核。
+            if _st == PositionStatus.ERROR:
+                raise RuntimeError(
+                    f"position query ERROR for {oanda_inst} — cannot prove flat"
+                )
             return _st == PositionStatus.OPEN
 
         def _open_restore(_spec):
@@ -5097,22 +5147,20 @@ def main():
         if _order in ("FAILED", "REDUCED"):
             # 反手未建立: 复核实际持仓(恢复可能成功也可能失败), 修正本地账本,
             # 使后续 S3/S5/S6 基于真实持仓(A8)。
+            # F2 修复: get_open_position 失败时**返回 ERROR 而不抛异常**,
+            # 故必须用 post_flip_position_on_book 判定——只有拿到明确的空仓(NONE)
+            # 才认为已平仓; ERROR / 异常一律保守地保留原仓, 绝不折算为「已平仓」。
             try:
                 _still, _ = get_open_position(api, OANDA_ACCOUNT_ID, oanda)
-                _is_open_now = _still == PositionStatus.OPEN
-                _query_ok = True
+                _is_open_now = post_flip_position_on_book(_still, query_ok=True)
             except Exception as _qe:
-                # 查询异常绝不能折算为「已平仓」: 若券商实际仍留有旧仓, 后续新候选
-                # 会在错误的持仓快照上通过敞口检查。保守假设旧仓仍在原方向(或已被
-                # 恢复), 由 S3/S5/S6 基于此拒绝冲突新开仓 (设计 §6.4 约束 3)。
-                _query_ok = False
-                _is_open_now = False
+                _is_open_now = post_flip_position_on_book(None, query_ok=False)
                 log.warning(
                     f"⚠️ {pair} ({oanda}): post-flip position query failed "
                     f"({type(_qe).__name__}) — conservatively keeping the ORIGINAL "
                     f"position on the book"
                 )
-            if _is_open_now or not _query_ok:
+            if _is_open_now:
                 _was_on_book = bool(open_pos_by_oanda.get(oanda, False))
                 open_pos_by_oanda[oanda] = True
                 if not _was_on_book:
@@ -5291,6 +5339,7 @@ def main():
         _pair = _c[2]
         _base, _quote = pair_parts.get(_pair, ("", ""))
         _sp = _score_parts_by_pair.get(_pair, {})
+        _s2 = _s2_info.get((_pair, _c[4]), {})
         # net signed exposure IF this candidate were accepted, relative to the
         # PRE-run book so each candidate is an independent counterfactual. A
         # held-pair flip replaces its own pre-run leg first (设计 §8).
@@ -5328,7 +5377,16 @@ def main():
                 "score_parts": _sp.get("score_parts"),
                 "was_flip": bool(_arb_was_flip.get(_cid)),
                 "counts_toward_cap": bool(_arb_counts_cap.get(_cid)),
-                "quote_ts_ms": None,  # reserved: future snapshot alignment (设计 §8)
+                "quote_ts_ms": _quote_ts_by_pair.get(_pair),
+                # [D2] Stage-C persistence evidence + the switches that produced
+                # this row, so the arrest/misfire analysis is recomputable offline.
+                "persist_count": _s2.get("count"),
+                "would_block": _s2.get("would_block"),
+                "persist_bars": int(MIN_SIGNAL_PERSIST_BARS),
+                "persist_shadow": int(MIN_SIGNAL_PERSIST_SHADOW),
+                "ccy_dir_guard": int(CCY_DIR_GUARD or 0),
+                "router_flip_exempt": int(ROUTER_FLIP_EXEMPT or 0),
+                "max_entries": int(MAX_ENTRIES),
                 "order_result": _arb_order.get(_cid, "SKIP"),
             }
         )
@@ -5358,7 +5416,16 @@ def main():
                 "score_parts": None,
                 "was_flip": False,
                 "counts_toward_cap": False,
-                "quote_ts_ms": None,
+                "quote_ts_ms": _quote_ts_by_pair.get(_m["pair"]),
+                # [D2] dropped at the strength gate → never reached S2, so the
+                # persistence evidence is null; switches still recorded.
+                "persist_count": None,
+                "would_block": None,
+                "persist_bars": int(MIN_SIGNAL_PERSIST_BARS),
+                "persist_shadow": int(MIN_SIGNAL_PERSIST_SHADOW),
+                "ccy_dir_guard": int(CCY_DIR_GUARD or 0),
+                "router_flip_exempt": int(ROUTER_FLIP_EXEMPT or 0),
+                "max_entries": int(MAX_ENTRIES),
                 "order_result": "SKIP",
             }
         )
