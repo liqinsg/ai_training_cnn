@@ -1808,39 +1808,27 @@ if DRY_RUN_MODE:
         "still execute normally."
     )
 # Entry cap per cycle (single-run NEW-entry quota, NOT the concurrency cap).
-# Priority (Stage A env axis, design §7.2):
-#   CLI -m/--max-entries
-#     > MAX_ENTRIES_LIVE|DEMO (selected by --live)
-#     > MAX_ENTRIES (legacy run.env key)
-#     > code default (live 1 / demo 3)
-# Never falls back to MAX_OPEN; 0 or negative = unset.
-_DEFAULT_ENTRIES_LIVE = 1
-_DEFAULT_ENTRIES_DEMO = 3
-_env_entries_axis = os.getenv("MAX_ENTRIES_LIVE" if LIVE_MODE else "MAX_ENTRIES_DEMO")
-_env_entries_legacy = os.getenv("MAX_ENTRIES")
+# demo/live 一视同仁: a single quota axis, NOT branched on --live.
+# Priority: CLI -m/--max-entries > run.env [MAX_ENTRIES]
+#           > profile MAX_ENTRIES_THIS_RUN > code default (3).
+# 0 or negative = unset; never falls back to MAX_OPEN.
+_DEFAULT_ENTRIES = 3
+_env_entries = os.getenv("MAX_ENTRIES")
 
 
 def _resolve_max_entries():
     if args.max_entries is not None:
         return args.max_entries, "CLI -m/--max-entries"
-    if _env_entries_axis is not None and _env_entries_axis.strip():
+    if _env_entries is not None and _env_entries.strip():
         try:
-            _v = int(float(_env_entries_axis))
+            _v = int(float(_env_entries))
             if _v > 0:
-                return _v, f"run.env [MAX_ENTRIES_{'LIVE' if LIVE_MODE else 'DEMO'}]"
+                return _v, "run.env [MAX_ENTRIES]"
         except ValueError:
             pass
-    if _env_entries_legacy is not None and _env_entries_legacy.strip():
-        try:
-            _v = int(float(_env_entries_legacy))
-            if _v > 0:
-                return _v, "run.env [MAX_ENTRIES] (legacy)"
-        except ValueError:
-            pass
-    return (
-        _DEFAULT_ENTRIES_LIVE if LIVE_MODE else _DEFAULT_ENTRIES_DEMO,
-        f"default ({'live' if LIVE_MODE else 'demo'})",
-    )
+    if MAX_ENTRIES_THIS_RUN and int(MAX_ENTRIES_THIS_RUN) > 0:
+        return int(MAX_ENTRIES_THIS_RUN), "profile MAX_ENTRIES_THIS_RUN"
+    return _DEFAULT_ENTRIES, "default"
 
 
 MAX_ENTRIES, _max_entries_source = _resolve_max_entries()
@@ -2695,11 +2683,13 @@ def _attempt_flip_recovery(spec, *, get_position_fn, open_fn):
     return "FAILED", f"restore rejected status={_status} | {_reason}"
 
 
-def _entry_arb_audit_path(logs_dir, profile_label, live_mode):
-    """Audit JSONL path: ``logs/entry_arbitration_{profile}_{env}.jsonl`` (§8)."""
+def _entry_arb_audit_path(logs_dir, profile_label):
+    """Audit JSONL path: ``logs/entry_arbitration_{profile}.jsonl`` (§8).
+
+    demo/live 一视同仁: no environment suffix — the run logic is identical in both.
+    """
     _safe = re.sub(r"[^\w\-]+", "_", str(profile_label).strip().lower()).strip("_")
-    _env = "live" if live_mode else "demo"
-    return Path(logs_dir) / f"entry_arbitration_{_safe}_{_env}.jsonl"
+    return Path(logs_dir) / f"entry_arbitration_{_safe}.jsonl"
 
 
 def _write_entry_arbitration_audit(path, records):
@@ -2715,11 +2705,13 @@ def _write_entry_arbitration_audit(path, records):
         log.warning(f"⚠️ entry-arbitration audit write failed ({type(e).__name__}): {e}")
 
 
-def _signal_persist_path(logs_dir, profile_label, live_mode):
-    """Signal-age state path: ``logs/signal_persist_{profile}_{env}.json`` (§6.6)."""
+def _signal_persist_path(logs_dir, profile_label):
+    """Signal-age state path: ``logs/signal_persist_{profile}.json`` (§6.6).
+
+    demo/live 一视同仁: no environment suffix.
+    """
     _safe = re.sub(r"[^\w\-]+", "_", str(profile_label).strip().lower()).strip("_")
-    _env = "live" if live_mode else "demo"
-    return Path(logs_dir) / f"signal_persist_{_safe}_{_env}.json"
+    return Path(logs_dir) / f"signal_persist_{_safe}.json"
 
 
 def _load_signal_persist(path):
@@ -4512,7 +4504,7 @@ def main():
     if MIN_SIGNAL_PERSIST_BARS > 0:
         _step_s = int(round({"15m": 0.25, "1H": 1.0, "H4": 4.0}.get(TIMEFRAME, 0.25) * 3600))
         _cycle_ts = int(time.time() // _step_s) * _step_s
-        _persist_path = _signal_persist_path(LOGS_DIR, PROFILE_LABEL, LIVE_MODE)
+        _persist_path = _signal_persist_path(LOGS_DIR, PROFILE_LABEL)
         _persist_state = advance_persistence(
             _load_signal_persist(_persist_path),
             [(c[2], c[4]) for c in all_candidates],
@@ -5272,7 +5264,7 @@ def main():
             }
         )
     _write_entry_arbitration_audit(
-        _entry_arb_audit_path(LOGS_DIR, PROFILE_LABEL, LIVE_MODE),
+        _entry_arb_audit_path(LOGS_DIR, PROFILE_LABEL),
         _audit_records,
     )
 
