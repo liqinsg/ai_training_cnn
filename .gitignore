@@ -63,3 +63,4 @@ locks/
 models_fcv2/
 experiments/phase3_3_demo/
 [[:cntrl:]]*
+post_exit_lock_profile*json

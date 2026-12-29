@@ -23,7 +23,7 @@ echo "════════════════════════�
 # the legacy 34-feature model and audits a different code path than production.
 cd "$SCRIPT_DIR" && \
 FX_BOT_MODEL_STEM=models_fcv2/trade_model_xgb OPT_USE_FEATURE_CONTRACT_V2=1 \
-/home/ubuntu/miniconda3/envs/ai-sprint/bin/python fx_trade_bot_v685.py -p ${PROFILE} --max-entries 10
+/home/ubuntu/miniconda3/envs/ai-sprint/bin/python fx_trade_bot_v685.py -p ${PROFILE}
 
 echo ""
 echo "════════════════════════════════════════"

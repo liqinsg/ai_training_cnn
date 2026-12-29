@@ -6,6 +6,8 @@
 # ──────────────────────────────────────────────────────
 import contextlib
 import copy
+import json
+import re
 import sys
 import os
 import time
@@ -72,6 +74,17 @@ from oandapyV20.endpoints.pricing import PricingInfo
 # from portfolio_balance import balance_from_config
 from sl_zone_hierarchy import compute_sl_zone
 from utils.candidate_ranking import rank_candidates, reserve_rotation_slot
+from utils.entry_arbitration import (
+    advance_persistence,
+    arbitrate_exposure,
+    dir_sign,
+    flip_direction_ok,
+    net_ccy_signs,
+    persistence_gate_blocks,
+    rotation_slot_available,
+    strength_gap,
+    truncate_to_cap,
+)
 from utils.prob_zone_sizing import (
     PROB_FACTORS,
     apply_strong_momentum_bonus,
@@ -375,6 +388,56 @@ if _env_cdg_raw is not None and _env_cdg_raw.strip():
     except ValueError:
         pass
 log.info(f"🧭 CCY_DIR_GUARD: {'on' if CCY_DIR_GUARD > 0 else 'off'}")
+# 反手名额豁免 (Stage A · ROUTER_FLIP_EXEMPT). 1 = 反手不占单轮新开名额(反手是风险
+# 处置动作, 不应与新开仓争名额); 0 = 反手与新开仓共享 cap、按列表顺序(旧行为).
+# 可逆: 默认 0 等于旧行为. 见设计文档 6.4/6.5.
+ROUTER_FLIP_EXEMPT = 0
+_env_rfe_raw = os.getenv("ROUTER_FLIP_EXEMPT")
+if _env_rfe_raw is not None and _env_rfe_raw.strip():
+    try:
+        ROUTER_FLIP_EXEMPT = 1 if int(float(_env_rfe_raw)) != 0 else 0
+    except ValueError:
+        pass
+log.info(f"🔀 ROUTER_FLIP_EXEMPT: {'on (flips exempt from cap)' if ROUTER_FLIP_EXEMPT else 'off (legacy: flips share cap)'}")
+# 冲突收敛 (Stage B · ROUTER_CONFLICT_KEEP_BEST). 1 = 当 CCY_DIR_GUARD 也开启时, 跳过
+# 「整组清空」的旧 quote 冲突逻辑, 改由方向守卫按 FINAL 保留最优者; 0 = 旧整组清空(默认).
+# 可逆: 默认 0 等于旧行为. 见设计文档 6.2/9 Stage B.
+ROUTER_CONFLICT_KEEP_BEST = 0
+_env_rckb_raw = os.getenv("ROUTER_CONFLICT_KEEP_BEST")
+if _env_rckb_raw is not None and _env_rckb_raw.strip():
+    try:
+        ROUTER_CONFLICT_KEEP_BEST = 1 if int(float(_env_rckb_raw)) != 0 else 0
+    except ValueError:
+        pass
+log.info(
+    f"⚔️ ROUTER_CONFLICT_KEEP_BEST: "
+    f"{'on (guard keeps best)' if ROUTER_CONFLICT_KEEP_BEST else 'off (legacy: clear whole quote group)'}"
+)
+# 最短持续期闸门 (Stage C · MIN_SIGNAL_PERSIST_BARS, 设计 §6.6). 同 pair/同方向须连续
+# 出现 N 个决策周期方可开仓; 0 = 关(旧行为, 可逆). 反手豁免. 优先级: run.env >
+# config profile > 默认 0.
+MIN_SIGNAL_PERSIST_BARS = int(P.get("MIN_SIGNAL_PERSIST_BARS", 0) or 0)
+_persist_bars_source = "config profile" if P.get("MIN_SIGNAL_PERSIST_BARS") else "default"
+_env_mspb_raw = os.getenv("MIN_SIGNAL_PERSIST_BARS")
+if _env_mspb_raw is not None and _env_mspb_raw.strip():
+    try:
+        MIN_SIGNAL_PERSIST_BARS = int(float(_env_mspb_raw))
+        _persist_bars_source = "run.env [MIN_SIGNAL_PERSIST_BARS]"
+    except ValueError:
+        pass
+# 影子开关 (默认 1): N>0 时 1 = 只记录将被拦截者(不拦截); 0 = 实际拦截. 优先级: run.env > 默认 1.
+MIN_SIGNAL_PERSIST_SHADOW = 1
+_env_msps_raw = os.getenv("MIN_SIGNAL_PERSIST_SHADOW")
+if _env_msps_raw is not None and _env_msps_raw.strip():
+    try:
+        MIN_SIGNAL_PERSIST_SHADOW = 1 if int(float(_env_msps_raw)) != 0 else 0
+    except ValueError:
+        pass
+log.info(
+    f"⏳ MIN_SIGNAL_PERSIST_BARS: {MIN_SIGNAL_PERSIST_BARS} "
+    f"(source: {_persist_bars_source}) | SHADOW: "
+    f"{'on (record only)' if MIN_SIGNAL_PERSIST_SHADOW else 'off (enforce)'}"
+)
 MAX_ENTRIES_THIS_RUN = P["MAX_ENTRIES_THIS_RUN"]
 MIN_CONVICTION = P["MIN_CONVICTION"]
 # Direction/rank gate. Priority: CLI (none exposed yet) > run.env MIN_GAP > PROFILE.
@@ -1744,20 +1807,43 @@ if DRY_RUN_MODE:
         "ALL read-only calls (positions, prices, candles, account info) "
         "still execute normally."
     )
-# Entry cap per cycle. Priority: CLI -m/--max-entries > run.env MAX_ENTRIES >
-# unified PROFILE's MAX_ENTRIES_THIS_RUN. (0/falsey → unlimited within MAX_OPEN.)
-MAX_ENTRIES = MAX_ENTRIES_THIS_RUN
-_max_entries_source = "config profile [MAX_ENTRIES_THIS_RUN]"
-_env_max_entries_raw = os.getenv("MAX_ENTRIES")
-if _env_max_entries_raw is not None and _env_max_entries_raw.strip():
-    try:
-        MAX_ENTRIES = int(_env_max_entries_raw)
-        _max_entries_source = "run.env [MAX_ENTRIES]"
-    except ValueError:
-        pass
-if args.max_entries is not None:
-    MAX_ENTRIES = args.max_entries
-    _max_entries_source = "CLI -m/--max-entries"
+# Entry cap per cycle (single-run NEW-entry quota, NOT the concurrency cap).
+# Priority (Stage A env axis, design §7.2):
+#   CLI -m/--max-entries
+#     > MAX_ENTRIES_LIVE|DEMO (selected by --live)
+#     > MAX_ENTRIES (legacy run.env key)
+#     > code default (live 1 / demo 3)
+# Never falls back to MAX_OPEN; 0 or negative = unset.
+_DEFAULT_ENTRIES_LIVE = 1
+_DEFAULT_ENTRIES_DEMO = 3
+_env_entries_axis = os.getenv("MAX_ENTRIES_LIVE" if LIVE_MODE else "MAX_ENTRIES_DEMO")
+_env_entries_legacy = os.getenv("MAX_ENTRIES")
+
+
+def _resolve_max_entries():
+    if args.max_entries is not None:
+        return args.max_entries, "CLI -m/--max-entries"
+    if _env_entries_axis is not None and _env_entries_axis.strip():
+        try:
+            _v = int(float(_env_entries_axis))
+            if _v > 0:
+                return _v, f"run.env [MAX_ENTRIES_{'LIVE' if LIVE_MODE else 'DEMO'}]"
+        except ValueError:
+            pass
+    if _env_entries_legacy is not None and _env_entries_legacy.strip():
+        try:
+            _v = int(float(_env_entries_legacy))
+            if _v > 0:
+                return _v, "run.env [MAX_ENTRIES] (legacy)"
+        except ValueError:
+            pass
+    return (
+        _DEFAULT_ENTRIES_LIVE if LIVE_MODE else _DEFAULT_ENTRIES_DEMO,
+        f"default ({'live' if LIVE_MODE else 'demo'})",
+    )
+
+
+MAX_ENTRIES, _max_entries_source = _resolve_max_entries()
 log.info(f"🔢 MAX_ENTRIES: {MAX_ENTRIES} (source: {_max_entries_source})")
 OANDA_GRANULARITY_MAP = {"15m": "M15", "1H": "H1", "H4": "H4", "D": "D"}
 OANDA_GRANULARITY = OANDA_GRANULARITY_MAP.get(TIMEFRAME, "H4")
@@ -1774,10 +1860,9 @@ _exec_label = (
     else "EXECUTE (mutating OANDA write calls ALLOWED)"
 )
 _run_mode_label = f"{_env_label} | {_exec_label}"
-_max_entries_label = f"{MAX_ENTRIES}" if MAX_ENTRIES else "unlimited (within MAX_OPEN)"
 log.info(
     f"🖥️  RUN MODE: {_run_mode_label} | MAX_OPEN={MAX_OPEN} | "
-    f"MAX_ENTRIES_THIS_RUN={_max_entries_label}"
+    f"MAX_ENTRIES={MAX_ENTRIES} (source: {_max_entries_source})"
 )
 # ═════════════ 结构化日志初始化 ═════════════
 json_log = StructuredLogger(PROFILE_LABEL)
@@ -2518,6 +2603,7 @@ def _flip_exec_plan(
     max_open: int,
     entries_this_run: int,
     max_entries: int,
+    flip_exempt: bool = False,
 ):
     """Decide how Step 7 must treat a candidate BEFORE closing anything.
 
@@ -2528,19 +2614,24 @@ def _flip_exec_plan(
     could skip the reverse (already-executed, MAX_OPEN, MAX_ENTRIES) is therefore
     evaluated here — a flip that fails any of them returns ``SKIP`` and the
     caller MUST NOT close the owned position (avoids the naked-short stranding).
+
+    ``flip_exempt`` (ROUTER_FLIP_EXEMPT=1) exempts a flip from the single-run
+    quota: a risk-reducing reverse is never throttled by ``MAX_ENTRIES``, which
+    only bounds NEW entries.
     """
     if already_executed:
         return "SKIP", "selected earlier this run"
     if flip_detail is None and is_open_owned:
         return "SKIP", "owned position already open — duplicate"
+    _is_flip = flip_detail is not None
     # A reverse frees the owned slot before its own order is placed, so one-in
     # one-out must not be blocked by the cap; account for the freed slot.
-    _slots = open_pos_count - (1 if flip_detail is not None else 0)
+    _slots = open_pos_count - (1 if _is_flip else 0)
     if max_open and _slots >= max_open:
         return "SKIP", f"MAX_OPEN={max_open} reached"
-    if max_entries and entries_this_run >= max_entries:
+    if max_entries and not (_is_flip and flip_exempt) and entries_this_run >= max_entries:
         return "SKIP", f"MAX_ENTRIES this run = {max_entries} reached"
-    return ("FLIP" if flip_detail is not None else "OPEN"), None
+    return ("FLIP" if _is_flip else "OPEN"), None
 
 
 def _flip_recovery_plan(owned_trade):
@@ -2602,6 +2693,58 @@ def _attempt_flip_recovery(spec, *, get_position_fn, open_fn):
         return "RESTORED", f"restored {spec['direction']} {spec['units']} units (status={_status})"
     _reason = _resp.get("message") or _resp.get("reason") or _status
     return "FAILED", f"restore rejected status={_status} | {_reason}"
+
+
+def _entry_arb_audit_path(logs_dir, profile_label, live_mode):
+    """Audit JSONL path: ``logs/entry_arbitration_{profile}_{env}.jsonl`` (§8)."""
+    _safe = re.sub(r"[^\w\-]+", "_", str(profile_label).strip().lower()).strip("_")
+    _env = "live" if live_mode else "demo"
+    return Path(logs_dir) / f"entry_arbitration_{_safe}_{_env}.jsonl"
+
+
+def _write_entry_arbitration_audit(path, records):
+    """Append one JSONL row per candidate (Stage A · §8). Best-effort — never raises."""
+    if not records:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as _f:
+            for _rec in records:
+                _f.write(json.dumps(_rec, ensure_ascii=False) + "\n")
+    except Exception as e:  # observability must never break the run
+        log.warning(f"⚠️ entry-arbitration audit write failed ({type(e).__name__}): {e}")
+
+
+def _signal_persist_path(logs_dir, profile_label, live_mode):
+    """Signal-age state path: ``logs/signal_persist_{profile}_{env}.json`` (§6.6)."""
+    _safe = re.sub(r"[^\w\-]+", "_", str(profile_label).strip().lower()).strip("_")
+    _env = "live" if live_mode else "demo"
+    return Path(logs_dir) / f"signal_persist_{_safe}_{_env}.json"
+
+
+def _load_signal_persist(path):
+    """Load the signal-age counters (Stage C). Missing/corrupt file → ``{}``."""
+    try:
+        with open(path, encoding="utf-8") as _f:
+            _data = json.load(_f)
+        return _data if isinstance(_data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:  # never let state I/O break a run
+        log.warning(f"⚠️ signal-persist load failed ({type(e).__name__}): {e}")
+        return {}
+
+
+def _save_signal_persist(path, state):
+    """Atomically persist the signal-age counters. Best-effort — never raises."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _tmp = path.with_suffix(path.suffix + ".tmp")
+        with open(_tmp, "w", encoding="utf-8") as _f:
+            json.dump(state, _f, ensure_ascii=False, indent=2)
+        os.replace(_tmp, path)
+    except Exception as e:
+        log.warning(f"⚠️ signal-persist save failed ({type(e).__name__}): {e}")
 
 
 # ─── MAIN TRADING FLOW ───────────────────────────────────────────────────────
@@ -3561,7 +3704,12 @@ def main():
         {},
     )
     all_candidates = []
+    # [Stage B · B4] 强弱矩阵缺失币种而被标记无效的候选 (pair 级), 供 §8 审计落 STRENGTH_MISSING.
+    _strength_missing = []
     _prob_audit = {}  # pair -> probability sizing audit line
+    # [Stage A · §8] pair -> {sl_pips, spread, score_parts} for the entry-arbitration
+    # audit JSONL (sl_pips/spread/score_parts are not part of the 11-element tuple).
+    _score_parts_by_pair = {}
     held_scores = {}  # oanda -> owned-position rotation snapshot (方案 C1)
     # [WHIPSAW-FIX 2026-12-25] oanda -> flip close detail. Flip exits
     # (QUICK-FLIP / DIRECTION-FLIP) are DEFERRED: the owned position is only
@@ -3631,7 +3779,18 @@ def main():
             spread_pips = 1.0
 
         base, quote = pair_parts[pair]
-        gap = strength_scores.get(base, 0) - strength_scores.get(quote, 0)
+        # [Stage B · B4] 缺失强弱值 = 未知, 绝不当中性 0.0 → 候选无效, 落 STRENGTH_MISSING.
+        gap = strength_gap(strength_scores, base, quote)
+        if gap is None:
+            log.warning(
+                f"🧭 STRENGTH_MISSING {pair} ({oanda}): strength absent for "
+                f"{base if base not in strength_scores else quote} — "
+                f"candidate INVALID (not neutral 0)"
+            )
+            _strength_missing.append(
+                {"pair": pair, "oanda": oanda, "base_ccy": base, "quote_ccy": quote}
+            )
+            continue
         mc_pct_up_now = mc_cache.get(pair, {}).get("p_up", 50.0)
 
         # ─── MC 概率带边界观察（只观察 · 不改仓位）────────────────────────────
@@ -4299,6 +4458,16 @@ def main():
             f"MC_P_UP={mc_pct_up:.0f}% | D-GATE={d_gate_label} | "
             f"FINAL={w['FINAL']:.2f}"
         )
+        # [Stage A · §8] Observability for the next iteration's cost/R:R ranking:
+        # persist sl_pips + spread + score_parts (none are in the 11-tuple).
+        _score_parts_by_pair[pair] = {
+            "sl_pips": round(abs(current - sl_price) / pip_cache[pair], 1),
+            "spread": round(spread_pips, 2),
+            "score_parts": {
+                "S": w["S"], "R": w["R"], "G": w["G"],
+                "A": w["A"], "X": w["X"], "M": w["M"],
+            },
+        }
 
         all_candidates.append(
             (
@@ -4328,219 +4497,154 @@ def main():
     # Highest FINAL first: the order loop below fills slots in list order.
     all_candidates = rank_candidates(all_candidates)
 
-    # ─── Conflict Detection: shared quote currency with opposite direction ─────
-    # Within this profile's group, if two or more candidates share the same
-    # quote currency but have opposite directions (e.g. short AUDUSD + long
-    # EURUSD → both quote USD), ALL candidates in that quote group are skipped.
-    from collections import defaultdict
+    # [Stage A · §8] Immutable S1 snapshot for the entry-arbitration audit:
+    # `rank` is the FINAL-descending position; reasons are filled in as later
+    # stages (S3 guard/bucket/conflict, S3b flip, S5 quota, S6 order) reject or
+    # approve candidates, then one JSONL row per candidate is written at the end.
+    _arb_candidates = list(all_candidates)
+    _arb_rank = {id(c): i for i, c in enumerate(all_candidates, 1)}
+    _arb_reason = {}
 
-    quote_dirs = defaultdict(list)
-    for i, (_, score, pair, oanda, direction, *_rest) in enumerate(all_candidates):
-        base, quote = pair_parts[pair]
-        quote_dirs[quote].append((direction, pair, score, i))
-
-    conflict_idx = set()
-    for quote, entries in quote_dirs.items():
-        has_buy = any(d == "BUY" for d, _, _, _ in entries)
-        has_sell = any(d == "SELL" for d, _, _, _ in entries)
-        if has_buy and has_sell:
-            for d, pair, score, i in entries:
-                conflict_idx.add(i)
-            log.warning(
-                f"⚔️  CONFLICT: quote={quote} has both BUY and SELL — "
-                f"skipping ALL {len(entries)} candidates: "
-                f"{[(p, d) for d, p, _, _ in entries]}"
-            )
-
-    if conflict_idx:
-        before = len(all_candidates)
-        all_candidates = [
-            c for i, c in enumerate(all_candidates) if i not in conflict_idx
-        ]
-        log.info(
-            f"⚔️  After conflict resolution: {len(all_candidates)}/{before} remain "
-            f"({before - len(all_candidates)} skipped)"
+    # ─── S2 · 最短持续期闸门 (Stage C, 默认关) ────────────────────────────────
+    # 设计 §6.6: 同 pair/同方向须连续 MIN_SIGNAL_PERSIST_BARS 个决策周期出现方可开仓;
+    # 反手豁免(风控换向不受延迟); 漏跑一个周期则计数重置为 1. SHADOW=1 只记录不拦截
+    # (C3). MIN_SIGNAL_PERSIST_BARS>0 才生效, =0 时整体空操作 = 旧行为(可逆回滚).
+    if MIN_SIGNAL_PERSIST_BARS > 0:
+        _step_s = int(round({"15m": 0.25, "1H": 1.0, "H4": 4.0}.get(TIMEFRAME, 0.25) * 3600))
+        _cycle_ts = int(time.time() // _step_s) * _step_s
+        _persist_path = _signal_persist_path(LOGS_DIR, PROFILE_LABEL, LIVE_MODE)
+        _persist_state = advance_persistence(
+            _load_signal_persist(_persist_path),
+            [(c[2], c[4]) for c in all_candidates],
+            cycle_ts=_cycle_ts,
+            step_seconds=_step_s,
         )
-
-    # ─── 方案 B2 · 币种桶并发上限 (相关性敞口控制) ──────────────────────────────
-    # 同一币种(无论作基础或计价)最多同时持有 MAX_PER_CURRENCY 仓 (0 = 不限/旧行为)。
-    # 计数 = 当前已持仓 + 本轮接受的候选; 候选按 FINAL 从高到低依次纳入, 纳入后若
-    # 使任一币种超上限则跳过该候选(保留更强者)。已持仓 pair 的候选(反手/重复)不额外
-    # 计入 —— 该 pair 的币种敞口已由持仓占位, 反手仅改方向、不改币种敞口。
-    # 目的: 抑制「同币种多仓(如 4×JPY)反转时同向同亏」的结构性风险(见 F10)。
-    if MAX_PER_CURRENCY and MAX_PER_CURRENCY > 0:
-        _ccy_count = defaultdict(int)
-        for _o, _is_open in open_pos_by_oanda.items():
-            if not _is_open:
-                continue
-            _cp = str(_o).split("_")
-            if len(_cp) >= 2:
-                _ccy_count[_cp[0]] += 1
-                _ccy_count[_cp[1]] += 1
-        _rejected = set()
-        # 元组首元素为 -FINAL, 故升序 == FINAL 降序(先纳入更强者)
-        for _c in sorted(all_candidates, key=lambda c: c[0]):
-            _o, _p = _c[3], _c[2]
-            if open_pos_by_oanda.get(_o, False):
-                continue  # 已持仓 pair: 币种敞口不变, 不额外计入
-            _base, _quote = pair_parts[_p]
-            if any(_ccy_count[_x] + 1 > MAX_PER_CURRENCY for _x in (_base, _quote)):
-                _rejected.add(id(_c))
-                continue
-            _ccy_count[_base] += 1
-            _ccy_count[_quote] += 1
-        if _rejected:
-            _before_ccy = len(all_candidates)
-            all_candidates = [c for c in all_candidates if id(c) not in _rejected]
-            log.info(
-                f"🧺 CCY-BUCKET (max {MAX_PER_CURRENCY}/ccy): "
-                f"{len(all_candidates)}/{_before_ccy} remain "
-                f"({_before_ccy - len(all_candidates)} skipped)"
-            )
-
-    # ─── 方案 D1 · 方向性币种敞口守卫 (任意共享币种, 含持仓) ──────────────────────
-    # 与 B2(方向无关计数)互补: 本守卫按「方向」判定。若某候选在某共享币种(基础
-    # 或计价)上的方向与现有净敞口相反 → 跳过该候选(保留更强者)。现有敞口 =
-    # 已持仓 + 本轮已接受的候选。仅当 CCY_DIR_GUARD > 0 时生效, 默认关(旧行为)。
-    # 目的: 拦截「同币种反向对冲」误开, 如同时 LONG USD_JPY(空 JPY) 与
-    # SHORT EUR_JPY(多 JPY) —— 两者 JPY 腿方向相反, 冲突检测只看本轮候选,
-    # 而 B2 方向无关, 均无法拦截。
-    if CCY_DIR_GUARD and CCY_DIR_GUARD > 0:
-        def _dir_sign(_d):
-            _d = str(_d).upper()
-            if _d in ("BUY", "LONG"):
-                return 1
-            if _d in ("SELL", "SHORT"):
-                return -1
-            return 0
-
-        _ccy_sign = defaultdict(int)  # 币种 → 净敞口方向 (+1 多 / -1 空 / 0 中性)
-        _ccy_unknown = set()          # 方向未知的已持仓币种(保守: 视为冲突)
-        for _o, _is_open in open_pos_by_oanda.items():
-            if not _is_open:
-                continue
-            _cp = str(_o).split("_")
-            if len(_cp) < 2:
-                continue
-            _sgn = _dir_sign((owned_trade_by_oanda.get(_o) or {}).get("direction"))
-            if _sgn == 0:
-                _ccy_unknown.add(_cp[0])
-                _ccy_unknown.add(_cp[1])
-                continue
-            _ccy_sign[_cp[0]] += _sgn
-            _ccy_sign[_cp[1]] -= _sgn
-
-        _dir_rejected = set()
-        # 元组首元素为 -FINAL, 故升序 == FINAL 降序(先纳入更强者)
-        for _c in sorted(all_candidates, key=lambda c: c[0]):
-            _o, _p, _d = _c[3], _c[2], _c[4]
-            if open_pos_by_oanda.get(_o, False):
-                continue  # 已持仓 pair 的反手/重复: 敞口由持仓代表, 交由反手逻辑处理
-            _sgn = _dir_sign(_d)
-            if _sgn == 0:
-                continue
-            _base, _quote = pair_parts[_p]
-            _hit = None
-            for _x, _x_sign in ((_base, _sgn), (_quote, -_sgn)):
-                if _x in _ccy_unknown:
-                    _hit = _x
-                    break
-                if _ccy_sign[_x] and _ccy_sign[_x] * _x_sign < 0:
-                    _hit = _x
-                    break
-            if _hit is not None:
-                _dir_rejected.add(id(_c))
+        _before_s2 = len(all_candidates)
+        _kept_s2 = []
+        _shadow_hits = 0
+        for _c in all_candidates:
+            _is_flip = bool(open_pos_by_oanda.get(_c[3], False))
+            _cnt = int(_persist_state.get(f"{_c[2]}|{_c[4]}", {}).get("count", 0))
+            if persistence_gate_blocks(
+                _cnt, MIN_SIGNAL_PERSIST_BARS, is_flip=_is_flip,
+                shadow=MIN_SIGNAL_PERSIST_SHADOW,
+            ):
+                _arb_reason[id(_c)] = "PERSIST_BARS_NOT_MET"
                 log.info(
-                    f"🧭 CCY-DIR-GUARD: skip {_p} {_d} — conflicts on {_hit} "
-                    f"(existing net={_ccy_sign.get(_hit, '?')})"
+                    f"⏳ S2 PERSIST: reject {_c[2]} {_c[4]} — age "
+                    f"{_cnt}/{MIN_SIGNAL_PERSIST_BARS} bars"
                 )
                 continue
-            _ccy_sign[_base] += _sgn
-            _ccy_sign[_quote] -= _sgn
+            if (
+                not _is_flip
+                and MIN_SIGNAL_PERSIST_SHADOW
+                and _cnt < MIN_SIGNAL_PERSIST_BARS
+            ):
+                _shadow_hits += 1
+                log.info(
+                    f"⏳ S2 PERSIST(shadow): would reject {_c[2]} {_c[4]} — age "
+                    f"{_cnt}/{MIN_SIGNAL_PERSIST_BARS} bars (kept)"
+                )
+            _kept_s2.append(_c)
+        all_candidates = _kept_s2
+        _save_signal_persist(_persist_path, _persist_state)
+        log.info(
+            f"⏳ S2 PERSIST: {len(all_candidates)}/{_before_s2} remain "
+            f"(N={MIN_SIGNAL_PERSIST_BARS}, shadow={MIN_SIGNAL_PERSIST_SHADOW}, "
+            f"would-block={_shadow_hits})"
+        )
 
-        if _dir_rejected:
-            _before_dir = len(all_candidates)
-            all_candidates = [c for c in all_candidates if id(c) not in _dir_rejected]
+    # ─── 冲突收敛 (Stage B) — 旧「整组清空」按开关门控 ──────────────────────────
+    # 设计 §6.2: 当 ROUTER_CONFLICT_KEEP_BEST=1 且 CCY_DIR_GUARD 开启时, 跳过「整组
+    # 清空」, 由下方单次遍历的方向守卫按 FINAL 保留最优者(其余落 CCY_DIR_CONFLICT)。
+    # 其他组合保留旧行为。可逆: 默认 0 = 旧行为。
+    _skip_legacy_conflict = bool(ROUTER_CONFLICT_KEEP_BEST) and bool(
+        CCY_DIR_GUARD and CCY_DIR_GUARD > 0
+    )
+    if _skip_legacy_conflict:
+        log.info(
+            "⚔️  ROUTER_CONFLICT_KEEP_BEST on: legacy whole-group clearing skipped "
+            "— the direction guard keeps the best of each quote group"
+        )
+    else:
+        # ─── Conflict Detection: shared quote currency with opposite direction ─────
+        # Within this profile's group, if two or more candidates share the same
+        # quote currency but have opposite directions (e.g. short AUDUSD + long
+        # EURUSD → both quote USD), ALL candidates in that quote group are skipped.
+        from collections import defaultdict
+
+        quote_dirs = defaultdict(list)
+        for i, (_, score, pair, oanda, direction, *_rest) in enumerate(all_candidates):
+            base, quote = pair_parts[pair]
+            quote_dirs[quote].append((direction, pair, score, i))
+
+        conflict_idx = set()
+        for quote, entries in quote_dirs.items():
+            has_buy = any(d == "BUY" for d, _, _, _ in entries)
+            has_sell = any(d == "SELL" for d, _, _, _ in entries)
+            if has_buy and has_sell:
+                for d, pair, score, i in entries:
+                    conflict_idx.add(i)
+                log.warning(
+                    f"⚔️  CONFLICT: quote={quote} has both BUY and SELL — "
+                    f"skipping ALL {len(entries)} candidates: "
+                    f"{[(p, d) for d, p, _, _ in entries]}"
+                )
+
+        if conflict_idx:
+            before = len(all_candidates)
+            for i in conflict_idx:
+                _arb_reason[id(all_candidates[i])] = "QUOTE_DIR_CONFLICT"
+            all_candidates = [
+                c for i, c in enumerate(all_candidates) if i not in conflict_idx
+            ]
             log.info(
-                f"🧭 CCY-DIR-GUARD: {len(all_candidates)}/{_before_dir} remain "
-                f"({_before_dir - len(all_candidates)} skipped)"
+                f"⚔️  After conflict resolution: {len(all_candidates)}/{before} remain "
+                f"({before - len(all_candidates)} skipped)"
             )
 
-    # ─── 方案 C1 · 跨对轮换 (Evict-Weakest Rotation) ────────────────────────────
-    # MAX_OPEN 占满时, 若存在一个未持仓候选的 FINAL 比当前"最弱持仓"高出
-    # ≥ ROTATION_DELTA, 则平掉最弱仓 (reason=REBALANCE) 释放槽位, 让本轮执行循环
-    # 把空出的槽位补给更强信号 (每轮最多换 1 个)。MAX_OPEN 不变。
-    # 保护: 最小持有 ROTATION_MIN_HOLD_BARS / 深亏豁免 (浮亏 > ROTATION_DEEP_LOSS_ATR×ATR)。
-    # REBALANCE 不写冷却 (冷却仅 TAKE_PROFIT 触发), 因此被换出的 pair 可正常再入场。
-    if ROTATION_ENABLED and open_pos_count >= MAX_OPEN and held_scores:
-        _bar_hours = {"15m": 0.25, "1H": 1.0, "H4": 4.0}.get(TIMEFRAME, 0.25)
-        _now = datetime.now(timezone.utc)
+    # ─── S3 · 敞口仲裁 (方向守卫 + 币种桶, 纯核心单次遍历) ────────────────────────
+    # 设计 §6.2: 币种桶(B2, 方向无关)与方向守卫(D1, 方向感知)必须在同一次遍历内判定 ——
+    # 分两次遍历时, 被第二项淘汰的候选可能已在第一项中挡掉了别人(B5)。已持仓 pair 的反手
+    # 不重复计数, 不被自身币种桶拒绝(B6)。默认两开关皆 0 → 空操作(旧行为)。
+    # 现有持仓方向表(oanda -> 方向), 供方向守卫与反手守护检查复用; S3b 反手执行后就地更新,
+    # 以便对实际持仓重跑 S3(设计 6.4 约束 3)。
+    _direction_by_oanda = {
+        _o: (owned_trade_by_oanda.get(_o) or {}).get("direction")
+        for _o, _is_open in open_pos_by_oanda.items()
+        if _is_open
+    }
+    _guard_on = bool(CCY_DIR_GUARD and CCY_DIR_GUARD > 0)
+    _bucket_on = bool(MAX_PER_CURRENCY and MAX_PER_CURRENCY > 0)
+    if _guard_on or _bucket_on:
+        _before_s3 = len(all_candidates)
+        all_candidates = arbitrate_exposure(
+            all_candidates,
+            pair_parts=pair_parts,
+            open_pos_by_oanda=open_pos_by_oanda,
+            direction_by_oanda=_direction_by_oanda,
+            max_per_currency=MAX_PER_CURRENCY,
+            ccy_dir_guard=CCY_DIR_GUARD,
+            reject_sink=_arb_reason,
+        )
+        if len(all_candidates) != _before_s3:
+            log.info(
+                f"🧭 S3 EXPOSURE-ARB: {len(all_candidates)}/{_before_s3} remain "
+                f"({_before_s3 - len(all_candidates)} skipped) "
+                f"[guard={'on' if _guard_on else 'off'}, "
+                f"bucket={'on' if _bucket_on else 'off'}]"
+            )
 
-        # 未持仓候选 (排除已持仓, 否则换仓无意义)
-        _fresh = [c for c in all_candidates if not open_pos_by_oanda.get(c[3], False)]
-        if _fresh:
-            _best = max(_fresh, key=lambda c: c[1])  # c[1] == FINAL
-            _best_final, _best_pair = float(_best[1]), _best[2]
-
-            # 选最弱持仓 (当轮 FINAL 最低)
-            _weak_oanda, _weak = min(held_scores.items(), key=lambda kv: kv[1]["final"])
-            _weak_final = float(_weak["final"])
-
-            if _best_final >= _weak_final + ROTATION_DELTA:
-                # 最小持有时间保护
-                _bars_held = 0.0
-                _ot = _weak.get("open_time") or ""
-                if _ot:
-                    try:
-                        _ot_dt = datetime.fromisoformat(str(_ot).replace("Z", "+00:00"))
-                        _bars_held = (_now - _ot_dt).total_seconds() / 3600.0 / _bar_hours
-                    except (TypeError, ValueError):
-                        _bars_held = 0.0
-
-                # 深亏豁免: 浮亏已超过 ROTATION_DEEP_LOSS_ATR × ATR → 不平, 避免割在地板
-                _entry, _last = float(_weak.get("entry") or 0.0), float(_weak.get("last_price") or 0.0)
-                _atr = float(_weak.get("atr") or 0.0)
-                _adverse = _entry - _last if _weak["dir"] == "BUY" else _last - _entry
-                _deep_loss = _atr > 0 and _adverse > ROTATION_DEEP_LOSS_ATR * _atr
-
-                if _bars_held < ROTATION_MIN_HOLD_BARS:
-                    log.info(
-                        f"🔁 ROTATION HOLD {_weak['pair']} ({_weak_oanda}): "
-                        f"held {_bars_held:.1f} < min {ROTATION_MIN_HOLD_BARS} bars — KEEP"
-                    )
-                elif _deep_loss:
-                    log.info(
-                        f"🔁 ROTATION SKIP {_weak['pair']} ({_weak_oanda}): deep loss "
-                        f"(adverse {_adverse:.5f} > {ROTATION_DEEP_LOSS_ATR}×ATR {_atr:.5f}) — EXEMPT"
-                    )
-                else:
-                    _detail = (
-                        f"rotation: {_weak['pair']} FINAL={_weak_final:.1f} → "
-                        f"{_best_pair} FINAL={_best_final:.1f} (Δ={_best_final - _weak_final:.1f})"
-                    )
-                    log.info(f"🔁 ROTATION EVICT {_weak['pair']} ({_weak_oanda}): {_detail}")
-                    try:
-                        if close_wrap(_weak_oanda, reason_code="REBALANCE", detail_msg=_detail):
-                            open_pos_by_oanda[_weak_oanda] = False
-                            open_pos_count = max(0, open_pos_count - 1)
-                            # 空出的槽位只给触发轮换的候选 (被换出的 pair 同时剔除)
-                            all_candidates = reserve_rotation_slot(
-                                all_candidates, _best[3], open_pos_by_oanda
-                            )
-                            log.info(
-                                f"🔁 ROTATION FREED slot: open_pos_count → {open_pos_count} "
-                                f"(candidate {_best_pair} may open this run)"
-                            )
-                    except Exception as _re:
-                        log.error(f"❌ ROTATION close failed {_weak_oanda}: {_re}")
-
-    # Execute Top Candidates
-    _cap = MAX_ENTRIES or MAX_OPEN
+    # ─── S3b(反手先行) → S4(轮换) → S5(截断) → S6(新开仓) ─────────────────────────
+    # v1.4 流水线(设计 §5)：反手先于轮换与新开仓执行,使轮换/新仓看到的是"反手后"的
+    # 真实持仓; 反手失败时按恢复后的持仓重跑 S3 再继续; 轮换仅当仍有新开名额时进行。
+    # 顺序即契约, 不得在别处再插入"半套"过滤。见设计 §5/§6.3/§6.4。
+    _cap = MAX_ENTRIES  # 单轮新开名额(恒为正; 设计 §6.5/§7.2)
     _rank_limit = min(MAX_OPEN - open_pos_count, _cap, len(all_candidates))
     log.info(
         f"🏆 RANKED: {len(all_candidates)} passed → opening top "
         f"{max(0, _rank_limit)} (MAX_OPEN={MAX_OPEN}, existing={open_pos_count}, "
-        f"MAX_ENTRIES={MAX_ENTRIES or 'unlimited'})"
+        f"MAX_ENTRIES={MAX_ENTRIES})"
     )
     for i, (_, score, pair, _, dir, _, _, _, _, tp_pips, units) in enumerate(
         all_candidates, 1
@@ -4552,6 +4656,15 @@ def main():
 
     executed_in_this_run = set()
     entries_this_run = 0
+    flip_count_this_run = 0  # [Stage A · §6.4] 反手执行计数(纯审计, 不参与任何 cap)
+
+    # [Stage A · §8] 审计: 逐候选记录 decision / order_result / was_flip /
+    # counts_toward_cap。rank/reason 由 S1 快照与各阶段填充, 循环结束后落 JSONL。
+    _arb_decision = {}   # id(candidate) -> True (approved & order OK/DRY_RUN)
+    _arb_order = {}      # id(candidate) -> "OK"/"DRY_RUN"/"REDUCED"/"FAILED"
+    _arb_was_flip = {}   # id(candidate) -> bool
+    _arb_counts_cap = {} # id(candidate) -> bool
+    _run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
 
     # [NAKED-SHORT FIX 2026-12-25] If a reverse order fails AFTER the owned
     # position was closed, restore the pre-flip position (same side/units/SL/TP)
@@ -4607,84 +4720,46 @@ def main():
             )
             trade_lines[pair] = f"🚨 [FLIP-RECOVERY FAILED] {pair} — {_detail}"
 
-    for (
-        _,
-        FINAL,
+    # [Stage A · §9] Shared order placement for S3b (reverse) and S6 (new entry) so
+    # the dry-run gate, ownership tags and flip-recovery wiring live in ONE place.
+    # Returns the order_result string used by the §8 audit (OK/DRY_RUN/REDUCED/FAILED).
+    def _place_open_order(
+        *,
         pair,
         oanda,
         direction,
         current,
         sl_price,
         tp_price,
-        dec,
         tp0_pips,
         size_units,
-    ) in all_candidates:
-        _flip_detail = _pending_flips.pop(oanda, None)
-        # [NAKED-SHORT FIX 2026-12-25] Decide BEFORE closing whether the reverse
-        # can be attempted this run. Every locally-decidable gate that could skip
-        # the reverse (already-executed, MAX_OPEN, MAX_ENTRIES) is evaluated
-        # here; a flip failing any of them is SKIPped WITHOUT closing, so the
-        # owned position is never stranded flat by local logic.
-        _action, _skip_reason = _flip_exec_plan(
-            flip_detail=_flip_detail,
-            already_executed=(oanda in executed_in_this_run),
-            is_open_owned=open_pos_by_oanda.get(oanda, False),
-            open_pos_count=open_pos_count,
-            max_open=MAX_OPEN,
-            entries_this_run=entries_this_run,
-            max_entries=MAX_ENTRIES,
-        )
-        if _action == "SKIP":
-            if _flip_detail is not None:
-                log.info(
-                    f"🔁 FLIP-KEPT {pair} ({oanda}): {_skip_reason} — "
-                    f"no reverse this run, existing position kept"
-                )
-            elif _skip_reason == "owned position already open — duplicate":
-                log.info(f"⏭️ {pair} ({oanda}): already open — SKIP DUPLICATE")
-            elif _skip_reason == "selected earlier this run":
-                log.info(f"⏭️ {pair} ({oanda}): selected in this run — SKIP DUPLICATE")
+        final_score,
+        is_flip,
+        restore_spec,
+    ):
+        nonlocal entries_this_run, flip_count_this_run, open_pos_count
+
+        def _count_success():
+            nonlocal entries_this_run, flip_count_this_run
+            if is_flip:
+                flip_count_this_run += 1
+                # FLIP_EXEMPT=0 (legacy): flips share the single-run quota.
+                if not ROUTER_FLIP_EXEMPT:
+                    entries_this_run += 1
             else:
-                log.info(f"⏭️ {pair}: {_skip_reason} — SKIP")
-            continue
+                entries_this_run += 1
 
-        # Safe to act. For a flip: capture the restore spec, then close the owned
-        # position right before placing the reverse order. If the close fails we
-        # abort the flip and keep the position (never close-at-a-loss w/o reverse).
-        _restore_spec = None
-        if _action == "FLIP":
-            _restore_spec = _flip_recovery_plan(owned_trade_by_oanda.get(oanda))
-            if not close_wrap(
-                oanda, reason_code="DIRECTION_FLIP", detail_msg=_flip_detail
-            ):
-                log.error(
-                    f"❌ {pair}: reverse close failed — aborting flip, keeping "
-                    f"existing position"
-                )
-                continue
-            open_pos_by_oanda[oanda] = False
-            open_pos_count = max(0, open_pos_count - 1)
-            # [P0-2 2026-12-25] Record the flip-close for the same-run guard too.
-            # Harmless here (this pair's reverse is placed in THIS iteration), but
-            # keeps the "every successful close ⇒ closed_this_run" invariant true.
-            closed_this_run.add(oanda)
-            # [方案 C2] 反手已提交: 给该 pair 写一段短冷却, 冷却期内不再 flip(见信号
-            # 阶段 FLIP_LOCK_HOURS 检查) —— 抑制震荡反转期的反复反手 churn。
-            if FLIP_LOCK_HOURS and FLIP_LOCK_HOURS > 0:
-                set_post_exit_lock(
-                    oanda, hours=FLIP_LOCK_HOURS, label="direction-flip"
-                )
-            trade_lines[pair] = (
-                f"📤 {pair} closed on opposite signal\n└─ {_flip_detail}"
-            )
-            log.info(
-                f"✅ {pair}: owned position closed on opposite signal — "
-                f"placing reverse order now"
-            )
+        def _book_after_success():
+            # A reverse keeps the pair held (one-out/one-in) — only its side
+            # changes, so capacity is unchanged. A new entry adds one slot.
+            open_pos_by_oanda[oanda] = True
+            if is_flip:
+                _direction_by_oanda[oanda] = direction
+            else:
+                open_pos_count += 1
 
+        _r = _open_reasons.get(pair, "UNKNOWN")
         if DRY_RUN_MODE:
-            _r = _open_reasons.get(pair, "UNKNOWN")
             log.info(f"✅ OPEN {pair} {direction} lots={size_units} → {_r}")
             log.info(
                 f"🎲 PROB-ZONE APPLIED {pair} {direction} | "
@@ -4692,10 +4767,10 @@ def main():
             )
             log.info(
                 f"🧪 [DRY-RUN] SIGNAL {pair} {direction} | "
-                f"SL={sl_price} | TP={tp_price} | Score={FINAL:.1f} — NO ORDER SENT"
+                f"SL={sl_price} | TP={tp_price} | Score={final_score:.1f} — NO ORDER SENT"
             )
             trade_lines[pair] = (
-                f"✅ {pair} {direction} Score={FINAL:.1f} | SL={sl_price} TP={tp_price}\n"
+                f"✅ {pair} {direction} Score={final_score:.1f} | SL={sl_price} TP={tp_price}\n"
                 f"└─ {_r}\n🧪 DRY-RUN"
             )
             send_telegram_message(
@@ -4703,10 +4778,10 @@ def main():
                 f"└─ {_r}\n🧪 DRY-RUN (no real order)"
             )
             set_cooldown(pair, oanda)
-            entries_this_run += 1
-            open_pos_count += 1
+            _count_success()
+            _book_after_success()
             executed_in_this_run.add(oanda)
-            continue
+            return "DRY_RUN"
 
         try:
             resp = open_oanda_order(
@@ -4731,7 +4806,6 @@ def main():
             )
             status = resp.get("status", "UNKNOWN")
             tid = resp.get("trade_id", "") or "?"
-            _r = _open_reasons.get(pair, "UNKNOWN")
 
             if status == "OK":
                 log.info(
@@ -4744,7 +4818,7 @@ def main():
                         LOGS_DIR, f"{OWNER_CLIENT_EXT_ID}_{oanda}", str(tid)
                     )
                 trade_lines[pair] = (
-                    f"✅ {pair} {direction} Score={FINAL:.1f} | SL={sl_price} TP={tp_price}\n"
+                    f"✅ {pair} {direction} Score={final_score:.1f} | SL={sl_price} TP={tp_price}\n"
                     f"└─ {_r}"
                 )
 
@@ -4756,7 +4830,7 @@ def main():
                     trade_id=str(tid),
                     sl=float(sl_price),
                     tp=float(tp_price),
-                    score_final=float(FINAL),
+                    score_final=float(final_score),
                 )
 
                 send_telegram_message(
@@ -4764,16 +4838,17 @@ def main():
                     f"└─ {_r}"
                 )
                 set_cooldown(pair, oanda)
-                entries_this_run += 1
-                open_pos_count += 1
+                _count_success()
+                _book_after_success()
                 executed_in_this_run.add(oanda)
+                return "OK"
             elif status == "DRY_RUN":
                 log.info(f"✅ OPEN {pair} {direction} lots={size_units} → {_r}")
                 log.info(
                     f"🧪 DRY_RUN {pair} {direction} | SL={sl_price} | TP={tp_price} — validated, no API call"
                 )
                 trade_lines[pair] = (
-                    f"✅ {pair} {direction} Score={FINAL:.1f} | SL={sl_price} TP={tp_price}\n"
+                    f"✅ {pair} {direction} Score={final_score:.1f} | SL={sl_price} TP={tp_price}\n"
                     f"└─ {_r}\n🧪 DRY-RUN"
                 )
                 send_telegram_message(
@@ -4781,43 +4856,396 @@ def main():
                     f"└─ {_r}\n🧪 DRY-RUN (no real order)"
                 )
                 set_cooldown(pair, oanda)
-                entries_this_run += 1
-                open_pos_count += 1
+                _count_success()
+                _book_after_success()
                 executed_in_this_run.add(oanda)
+                return "DRY_RUN"
             elif status == "REDUCED":
                 log.warning(
                     f"⚠️ {pair} {direction} — fill REDUCED existing pos, no new trade opened"
                 )
                 trade_lines[pair] = (
-                    f"⚠️ [REDUCED] {pair} {direction} Score={FINAL:.1f} — reduced existing pos"
+                    f"⚠️ [REDUCED] {pair} {direction} Score={final_score:.1f} — reduced existing pos"
                 )
                 # [NAKED-SHORT FIX] For a flip the owned position is already closed,
                 # so a REDUCED reverse means no reverse was established → restore.
-                if _action == "FLIP":
-                    _flip_recover(pair, oanda, _restore_spec, "reverse status=REDUCED")
+                if is_flip:
+                    _flip_recover(pair, oanda, restore_spec, "reverse status=REDUCED")
+                return "REDUCED"
             else:
                 reason = resp.get("message") or resp.get("reason") or status
                 log.error(
                     f"❌ ORDER FAILED {pair} {direction} — status={status} | {reason}"
                 )
                 trade_lines[pair] = (
-                    f"❌ [FAILED {status}] {pair} {direction} Score={FINAL:.1f} — {reason}"
+                    f"❌ [FAILED {status}] {pair} {direction} Score={final_score:.1f} — {reason}"
                 )
                 # [NAKED-SHORT FIX] The close already happened; recover the position.
-                if _action == "FLIP":
+                if is_flip:
                     _flip_recover(
-                        pair, oanda, _restore_spec, f"reverse status={status} | {reason}"
+                        pair, oanda, restore_spec, f"reverse status={status} | {reason}"
                     )
+                return "FAILED"
         except Exception as e:
             log.error(f"❌ ORDER FAILED {pair}: {type(e).__name__}: {e}")
             trade_lines[pair] = (
-                f"❌ [EXCEPTION] {pair} {direction} Score={FINAL:.1f} — {type(e).__name__}: {e}"
+                f"❌ [EXCEPTION] {pair} {direction} Score={final_score:.1f} — {type(e).__name__}: {e}"
             )
             # [NAKED-SHORT FIX] The close already happened; recover the position.
-            if _action == "FLIP":
+            if is_flip:
                 _flip_recover(
-                    pair, oanda, _restore_spec, f"reverse exception {type(e).__name__}: {e}"
+                    pair, oanda, restore_spec, f"reverse exception {type(e).__name__}: {e}"
                 )
+            return "FAILED"
+
+    # ─── S3b · 反手先行执行 (设计 §5/§6.4) ─────────────────────────────────────
+    # 反手是同一 pair 上"先平后开"的换向: ROUTER_FLIP_EXEMPT=1 时不占单轮新开名额,
+    # 但必须通过方向守卫(判定时先移除该 pair 旧方向, 见 R7)。反手一律先于轮换与新
+    # 开仓执行, 使 S4/S5/S6 看到的是"反手后"的真实持仓; 反手失败则复核实际持仓,
+    # 再对后续新开仓重跑 S3(§5 S3b / §6.4 约束 3)。
+    _flip_ids = {
+        id(_c)
+        for _c in all_candidates
+        if _pending_flips.get(_c[3]) is not None or open_pos_by_oanda.get(_c[3], False)
+    }
+    _flips = [_c for _c in all_candidates if id(_c) in _flip_ids]
+    _new_pending = [_c for _c in all_candidates if id(_c) not in _flip_ids]
+
+    for _c in _flips:
+        (
+            _,
+            FINAL,
+            pair,
+            oanda,
+            direction,
+            current,
+            sl_price,
+            tp_price,
+            dec,
+            tp0_pips,
+            size_units,
+        ) = _c
+        _cid = id(_c)
+        _flip_detail = _pending_flips.pop(oanda, None)
+        # [NAKED-SHORT FIX 2026-12-25] Decide BEFORE closing whether the reverse
+        # can be attempted this run. Every locally-decidable gate that could skip
+        # the reverse (already-executed, MAX_OPEN, MAX_ENTRIES) is evaluated
+        # here; a flip failing any of them is SKIPped WITHOUT closing, so the
+        # owned position is never stranded flat by local logic.
+        _action, _skip_reason = _flip_exec_plan(
+            flip_detail=_flip_detail,
+            already_executed=(oanda in executed_in_this_run),
+            is_open_owned=open_pos_by_oanda.get(oanda, False),
+            open_pos_count=open_pos_count,
+            max_open=MAX_OPEN,
+            entries_this_run=entries_this_run,
+            max_entries=MAX_ENTRIES,
+            flip_exempt=bool(ROUTER_FLIP_EXEMPT),
+        )
+        if _action == "SKIP":
+            if _flip_detail is not None:
+                log.info(
+                    f"🔁 FLIP-KEPT {pair} ({oanda}): {_skip_reason} — "
+                    f"no reverse this run, existing position kept"
+                )
+            elif _skip_reason == "owned position already open — duplicate":
+                log.info(f"⏭️ {pair} ({oanda}): already open — SKIP DUPLICATE")
+            elif _skip_reason == "selected earlier this run":
+                log.info(f"⏭️ {pair} ({oanda}): selected in this run — SKIP DUPLICATE")
+            else:
+                log.info(f"⏭️ {pair}: {_skip_reason} — SKIP")
+            _arb_reason[_cid] = _skip_reason or "SKIP"
+            _arb_decision[_cid] = False
+            _arb_order[_cid] = "SKIP"
+            _arb_was_flip[_cid] = _flip_detail is not None
+            _arb_counts_cap[_cid] = False
+            continue
+
+        # 反手方向守卫(R7): 先移除该 pair 旧方向, 再判定新方向是否与其它共享币种的
+        # 净敞口冲突。冲突 → 保留原仓, 不平不反(A6 默认)。
+        if CCY_DIR_GUARD and CCY_DIR_GUARD > 0:
+            _dir_ok, _dir_hit = flip_direction_ok(
+                oanda, pair, direction, open_pos_by_oanda, _direction_by_oanda
+            )
+            if not _dir_ok:
+                log.warning(
+                    f"🧭 FLIP-DIR-GUARD: keep {pair} ({oanda}) — reverse {direction} "
+                    f"conflicts on {_dir_hit}; NOT closed, NOT reversed"
+                )
+                _arb_reason[_cid] = "CCY_DIR_CONFLICT"
+                _arb_decision[_cid] = False
+                _arb_order[_cid] = "SKIP"
+                _arb_was_flip[_cid] = True
+                _arb_counts_cap[_cid] = False
+                continue
+
+        # Safe to act. For a flip: capture the restore spec, then close the owned
+        # position right before placing the reverse order. If the close fails we
+        # abort the flip and keep the position (never close-at-a-loss w/o reverse).
+        _restore_spec = _flip_recovery_plan(owned_trade_by_oanda.get(oanda))
+        if not close_wrap(
+            oanda, reason_code="DIRECTION_FLIP", detail_msg=_flip_detail
+        ):
+            log.error(
+                f"❌ {pair}: reverse close failed — aborting flip, keeping "
+                f"existing position"
+            )
+            _arb_reason[_cid] = "FLIP_CLOSE_FAILED"
+            _arb_decision[_cid] = False
+            _arb_order[_cid] = "SKIP"
+            _arb_was_flip[_cid] = True
+            _arb_counts_cap[_cid] = False
+            continue
+        open_pos_by_oanda[oanda] = False
+        open_pos_count = max(0, open_pos_count - 1)
+        # [P0-2 2026-12-25] Record the flip-close for the same-run guard too.
+        # Harmless here (this pair's reverse is placed in THIS iteration), but
+        # keeps the "every successful close ⇒ closed_this_run" invariant true.
+        closed_this_run.add(oanda)
+        # [方案 C2] 反手已提交: 给该 pair 写一段短冷却, 冷却期内不再 flip(见信号
+        # 阶段 FLIP_LOCK_HOURS 检查) —— 抑制震荡反转期的反复反手 churn。
+        if FLIP_LOCK_HOURS and FLIP_LOCK_HOURS > 0:
+            set_post_exit_lock(
+                oanda, hours=FLIP_LOCK_HOURS, label="direction-flip"
+            )
+        trade_lines[pair] = (
+            f"📤 {pair} closed on opposite signal\n└─ {_flip_detail}"
+        )
+        log.info(
+            f"✅ {pair}: owned position closed on opposite signal — "
+            f"placing reverse order now"
+        )
+
+        _order = _place_open_order(
+            pair=pair,
+            oanda=oanda,
+            direction=direction,
+            current=current,
+            sl_price=sl_price,
+            tp_price=tp_price,
+            tp0_pips=tp0_pips,
+            size_units=size_units,
+            final_score=FINAL,
+            is_flip=True,
+            restore_spec=_restore_spec,
+        )
+        _arb_order[_cid] = _order
+        _arb_was_flip[_cid] = True
+        _arb_counts_cap[_cid] = (not ROUTER_FLIP_EXEMPT)
+        _arb_decision[_cid] = _order in ("OK", "DRY_RUN")
+
+        if _order in ("FAILED", "REDUCED"):
+            # 反手未建立: 复核实际持仓(恢复可能成功也可能失败), 修正本地账本,
+            # 使后续 S3/S5/S6 基于真实持仓(A8)。
+            try:
+                _still, _ = get_open_position(api, OANDA_ACCOUNT_ID, oanda)
+                _is_open_now = _still == PositionStatus.OPEN
+            except Exception:
+                _is_open_now = False
+            if _is_open_now:
+                open_pos_by_oanda[oanda] = True
+                open_pos_count += 1
+                if _restore_spec:
+                    _direction_by_oanda[oanda] = _restore_spec["direction"]
+            else:
+                _direction_by_oanda.pop(oanda, None)
+
+    if flip_count_this_run:
+        log.info(
+            f"🔁 FLIP-COUNT this run: {flip_count_this_run} reverse(s) executed "
+            f"(exempt={bool(ROUTER_FLIP_EXEMPT)}, entries_this_run={entries_this_run})"
+        )
+
+    # 反手执行后按实际持仓复核敞口: 对新开仓候选重跑 S3(方向守卫 + 币种桶, §5 S3b / 6.4 约束 3)。
+    if _new_pending and (_guard_on or _bucket_on):
+        _new_pending = arbitrate_exposure(
+            _new_pending,
+            pair_parts=pair_parts,
+            open_pos_by_oanda=open_pos_by_oanda,
+            direction_by_oanda=_direction_by_oanda,
+            max_per_currency=MAX_PER_CURRENCY,
+            ccy_dir_guard=CCY_DIR_GUARD,
+            reject_sink=_arb_reason,
+        )
+
+    # ─── S4 · 跨对轮换 (Evict-Weakest Rotation) ──────────────────────────────
+    # 仅当仍有新开名额(rotation_slot_available)时才轮换, 否则会"白平"一个持仓却无
+    # 新仓可补(§6.3)。触发者须已通过 S2/S3(位于 _new_pending); 不得换出本轮反手过
+    # 的 pair。释放的槽位只给触发轮换的候选(reserve_rotation_slot)。
+    if (
+        ROTATION_ENABLED
+        and open_pos_count >= MAX_OPEN
+        and held_scores
+        and rotation_slot_available(_cap, entries_this_run)
+    ):
+        _bar_hours = {"15m": 0.25, "1H": 1.0, "H4": 4.0}.get(TIMEFRAME, 0.25)
+        _now = datetime.now(timezone.utc)
+
+        # 未持仓候选 (排除已持仓, 否则换仓无意义)
+        _fresh = [c for c in _new_pending if not open_pos_by_oanda.get(c[3], False)]
+        if _fresh:
+            _best = max(_fresh, key=lambda c: c[1])  # c[1] == FINAL
+            _best_final, _best_pair = float(_best[1]), _best[2]
+
+            # 选最弱持仓 (当轮 FINAL 最低)
+            _weak_oanda, _weak = min(held_scores.items(), key=lambda kv: kv[1]["final"])
+            _weak_final = float(_weak["final"])
+
+            if _best_final >= _weak_final + ROTATION_DELTA:
+                # 最小持有时间保护
+                _bars_held = 0.0
+                _ot = _weak.get("open_time") or ""
+                if _ot:
+                    try:
+                        _ot_dt = datetime.fromisoformat(str(_ot).replace("Z", "+00:00"))
+                        _bars_held = (_now - _ot_dt).total_seconds() / 3600.0 / _bar_hours
+                    except (TypeError, ValueError):
+                        _bars_held = 0.0
+
+                # 深亏豁免: 浮亏已超过 ROTATION_DEEP_LOSS_ATR × ATR → 不平, 避免割在地板
+                _entry, _last = float(_weak.get("entry") or 0.0), float(_weak.get("last_price") or 0.0)
+                _atr = float(_weak.get("atr") or 0.0)
+                _adverse = _entry - _last if _weak["dir"] == "BUY" else _last - _entry
+                _deep_loss = _atr > 0 and _adverse > ROTATION_DEEP_LOSS_ATR * _atr
+
+                if _bars_held < ROTATION_MIN_HOLD_BARS:
+                    log.info(
+                        f"🔁 ROTATION HOLD {_weak['pair']} ({_weak_oanda}): "
+                        f"held {_bars_held:.1f} < min {ROTATION_MIN_HOLD_BARS} bars — KEEP"
+                    )
+                elif _deep_loss:
+                    log.info(
+                        f"🔁 ROTATION SKIP {_weak['pair']} ({_weak_oanda}): deep loss "
+                        f"(adverse {_adverse:.5f} > {ROTATION_DEEP_LOSS_ATR}×ATR {_atr:.5f}) — EXEMPT"
+                    )
+                else:
+                    _detail = (
+                        f"rotation: {_weak['pair']} FINAL={_weak_final:.1f} → "
+                        f"{_best_pair} FINAL={_best_final:.1f} (Δ={_best_final - _weak_final:.1f})"
+                    )
+                    log.info(f"🔁 ROTATION EVICT {_weak['pair']} ({_weak_oanda}): {_detail}")
+                    try:
+                        if close_wrap(_weak_oanda, reason_code="REBALANCE", detail_msg=_detail):
+                            open_pos_by_oanda[_weak_oanda] = False
+                            open_pos_count = max(0, open_pos_count - 1)
+                            # 空出的槽位只给触发轮换的候选 (被换出的 pair 同时剔除)
+                            _new_pending = reserve_rotation_slot(
+                                _new_pending, _best[3], open_pos_by_oanda
+                            )
+                            log.info(
+                                f"🔁 ROTATION FREED slot: open_pos_count → {open_pos_count} "
+                                f"(candidate {_best_pair} may open this run)"
+                            )
+                    except Exception as _re:
+                        log.error(f"❌ ROTATION close failed {_weak_oanda}: {_re}")
+
+    # ─── S5 · 名额截断 (仅新开仓) ─────────────────────────────────────────────
+    # min(剩余名额, MAX_OPEN 空位); 赢家通吃——被截断者不因高名次下单失败而补位(§6.5)。
+    _new_approved = truncate_to_cap(
+        _new_pending,
+        cap=_cap,
+        entries_this_run=entries_this_run,
+        open_pos_count=open_pos_count,
+        max_open=MAX_OPEN,
+    )
+    _approved_ids = {id(_c) for _c in _new_approved}
+    for _c in _new_pending:
+        if id(_c) in _approved_ids:
+            continue
+        _arb_reason.setdefault(id(_c), "QUOTA_EXCEEDED")
+        _arb_decision[id(_c)] = False
+        _arb_order[id(_c)] = "SKIP"
+        _arb_was_flip[id(_c)] = False
+        _arb_counts_cap[id(_c)] = True
+
+    # ─── S6 · 执行批准的新开仓 ───────────────────────────────────────────────
+    for _c in _new_approved:
+        (
+            _,
+            FINAL,
+            pair,
+            oanda,
+            direction,
+            current,
+            sl_price,
+            tp_price,
+            dec,
+            tp0_pips,
+            size_units,
+        ) = _c
+        _cid = id(_c)
+        _order = _place_open_order(
+            pair=pair,
+            oanda=oanda,
+            direction=direction,
+            current=current,
+            sl_price=sl_price,
+            tp_price=tp_price,
+            tp0_pips=tp0_pips,
+            size_units=size_units,
+            final_score=FINAL,
+            is_flip=False,
+            restore_spec=None,
+        )
+        _arb_order[_cid] = _order
+        _arb_was_flip[_cid] = False
+        _arb_counts_cap[_cid] = True
+        _arb_decision[_cid] = _order in ("OK", "DRY_RUN")
+        if _order not in ("OK", "DRY_RUN"):
+            # 失败可见性(§6.5): 名额留空、不补位, 显式记录 ORDER_FAILED。
+            _arb_reason[_cid] = "ORDER_FAILED"
+
+    # ─── §8 · 入场仲裁审计 (每候选一行 JSONL) ─────────────────────────────────
+    _audit_ts = datetime.now(timezone.utc).isoformat()
+    _net_signs, _ = net_ccy_signs(open_pos_by_oanda, _direction_by_oanda)
+    _audit_records = []
+    for _c in _arb_candidates:
+        _cid = id(_c)
+        _pair = _c[2]
+        _base, _quote = pair_parts.get(_pair, ("", ""))
+        _sp = _score_parts_by_pair.get(_pair, {})
+        # net signed exposure IF this candidate were accepted; a held-pair flip
+        # replaces its own leg first (设计 §8 `net_exposure_after`).
+        _net_after = dict(_net_signs)
+        _csgn = dir_sign(_c[4])
+        if _csgn != 0:
+            if open_pos_by_oanda.get(_c[3], False):
+                _old = dir_sign(_direction_by_oanda.get(_c[3]))
+                _net_after[_base] = _net_after.get(_base, 0) - _old
+                _net_after[_quote] = _net_after.get(_quote, 0) + _old
+            _net_after[_base] = _net_after.get(_base, 0) + _csgn
+            _net_after[_quote] = _net_after.get(_quote, 0) - _csgn
+        _audit_records.append(
+            {
+                "ts": _audit_ts,
+                "snapshot_run_id": _run_id,
+                "pair": _pair,
+                "oanda": _c[3],
+                "direction": _c[4],
+                "final": round(float(_c[1]), 4),
+                "rank": _arb_rank.get(_cid),
+                "base_ccy": _base,
+                "quote_ccy": _quote,
+                "net_exposure_after": {k: v for k, v in _net_after.items() if v},
+                "decision": "APPROVED" if _arb_decision.get(_cid) else "REJECTED",
+                "reject_reason": (
+                    None
+                    if _arb_decision.get(_cid)
+                    else _arb_reason.get(_cid, "NOT_SELECTED")
+                ),
+                "sl_pips": _sp.get("sl_pips"),
+                "spread": _sp.get("spread"),
+                "score_parts": _sp.get("score_parts"),
+                "was_flip": bool(_arb_was_flip.get(_cid)),
+                "counts_toward_cap": bool(_arb_counts_cap.get(_cid)),
+                "quote_ts_ms": None,  # reserved: future snapshot alignment (设计 §8)
+                "order_result": _arb_order.get(_cid, "SKIP"),
+            }
+        )
+    _write_entry_arbitration_audit(
+        _entry_arb_audit_path(LOGS_DIR, PROFILE_LABEL, LIVE_MODE),
+        _audit_records,
+    )
 
     if trade_lines:
         summary = (

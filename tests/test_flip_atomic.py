@@ -218,16 +218,29 @@ def _call_names(node):
 
 
 def _exec_loop():
-    """The Step-7 execution `for ... in all_candidates:` loop (iter is the NAME)."""
+    """The S3b flip-execution loop — the one that consults ``_flip_exec_plan``.
+
+    Stage A (docs/ENTRY_ARBITRATION_FINAL_DESIGN.md §5) split the single Step-7
+    ``for ... in all_candidates:`` loop into S3b (flips) / S4 (rotation) /
+    S5 (truncate) / S6 (new entries). The naked-short contract now lives in the
+    S3b flip loop: it is the only loop that evaluates ``_flip_exec_plan`` and
+    closes the owned position before the reverse order.
+    """
     tree = ast.parse(SRC)
     loops = [
         n
         for n in ast.walk(tree)
         if isinstance(n, ast.For)
-        and isinstance(n.iter, ast.Name)
-        and n.iter.id == "all_candidates"
+        and any(
+            isinstance(c, ast.Call)
+            and isinstance(c.func, ast.Name)
+            and c.func.id == "_flip_exec_plan"
+            for c in ast.walk(n)
+        )
     ]
-    assert len(loops) == 1, "expected exactly one execution loop over all_candidates"
+    assert len(loops) == 1, (
+        "expected exactly one execution loop consulting _flip_exec_plan"
+    )
     return loops[0]
 
 
@@ -277,9 +290,20 @@ def test_close_failure_aborts_before_reverse_order():
 
 
 def test_reverse_order_placed_after_close_on_success():
-    """Normal success path: close first, then the reverse open, in the loop."""
+    """Normal success path: close first, then the reverse open, in the loop.
+
+    Stage A moved the broker call into the shared ``_place_open_order`` helper
+    (reused by S3b and S6), so the flip loop closes via ``close_wrap`` and then
+    asks the helper to place the reverse — the ordering is still close → open.
+    """
     body = ast.get_source_segment(SRC, _exec_loop())
-    assert body.index("close_wrap(") < body.index("open_oanda_order(")
+    assert body.index("close_wrap(") < body.index("_place_open_order(")
+    helper = next(
+        n
+        for n in ast.walk(ast.parse(SRC))
+        if isinstance(n, ast.FunctionDef) and n.name == "_place_open_order"
+    )
+    assert "open_oanda_order(" in ast.get_source_segment(SRC, helper)
 
 
 def test_recovery_is_wired_into_main():

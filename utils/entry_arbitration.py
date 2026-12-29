@@ -1,0 +1,257 @@
+"""Pure, side-effect-free helpers for single-run entry arbitration.
+
+Stage A of `docs/ENTRY_ARBITRATION_FINAL_DESIGN.md` (v1.4). Every function here
+is deterministic given its arguments, so it can be unit-tested without importing
+the bot (which fires config/API side effects).
+
+Candidate tuple schema (built in ``fx_trade_bot_v685.py``)::
+
+    (-FINAL, FINAL, pair, oanda, direction, current, sl_price, tp_price,
+     dec, tp_pips_eff, size_units)
+
+so ``c[0] == -FINAL`` (ascending == FINAL descending) and ``c[3]`` is the OANDA
+instrument name (e.g. ``USD_JPY``).
+"""
+
+from collections import defaultdict
+
+_LONG = {"BUY", "LONG"}
+_SHORT = {"SELL", "SHORT"}
+
+
+def dir_sign(direction):
+    """Signed direction: ``+1`` long/BUY, ``-1`` short/SELL, ``0`` unknown."""
+    d = str(direction or "").strip().upper()
+    if d in _LONG:
+        return 1
+    if d in _SHORT:
+        return -1
+    return 0
+
+
+def net_ccy_signs(open_pos_by_oanda, direction_by_oanda):
+    """Net signed currency exposure across every open position.
+
+    Returns ``(signs, unknown)``:
+
+    * ``signs[ccy]`` — net signed units of that currency (base ``+s``, quote
+      ``-s`` for a position with sign ``s``); only non-zero entries matter.
+    * ``unknown`` — currencies of positions whose side could not be read. Callers
+      treat these as conflicting (conservative), never as neutral.
+    """
+    signs = defaultdict(int)
+    unknown = set()
+    for oanda, is_open in open_pos_by_oanda.items():
+        if not is_open:
+            continue
+        parts = str(oanda).split("_")
+        if len(parts) < 2:
+            continue
+        base, quote = parts[0], parts[1]
+        s = dir_sign(direction_by_oanda.get(oanda))
+        if s == 0:
+            unknown.add(base)
+            unknown.add(quote)
+            continue
+        signs[base] += s
+        signs[quote] -= s
+    return signs, unknown
+
+
+def flip_direction_ok(
+    oanda, pair, new_direction, open_pos_by_oanda, direction_by_oanda
+):
+    """Would flipping ``pair`` to ``new_direction`` keep shared currencies aligned?
+
+    The pair's own current exposure is removed first (the flip *replaces* it, not
+    adds to it), then the new direction is checked against every shared currency.
+    Returns ``(ok, hit_currency)`` — ``hit_currency`` names the conflicting
+    currency when ``ok`` is False, else ``None``.
+    """
+    signs, unknown = net_ccy_signs(open_pos_by_oanda, direction_by_oanda)
+    base, quote = (str(pair).split("_") + ["", ""])[:2]
+    old = dir_sign(direction_by_oanda.get(oanda))
+    signs[base] -= old
+    signs[quote] += old
+
+    s = dir_sign(new_direction)
+    if s == 0:  # unknown new side → cannot prove a conflict
+        return True, None
+    for ccy, want in ((base, s), (quote, -s)):
+        if ccy in unknown:
+            return False, ccy
+        if signs[ccy] and signs[ccy] * want < 0:
+            return False, ccy
+    return True, None
+
+
+def truncate_to_cap(new_candidates, *, cap, entries_this_run, open_pos_count, max_open):
+    """Slice pending *new* entries to the single-run quota and free capacity.
+
+    ``min(remaining quota, free MAX_OPEN slots)`` — flips are handled separately
+    and never pass through here. Winner-takes-all: the caller loops over exactly
+    this slice, so a failed order never promotes a weaker candidate into the slot.
+    """
+    free = max(0, int(max_open) - int(open_pos_count))
+    remaining = max(0, int(cap) - int(entries_this_run))
+    return list(new_candidates[: max(0, min(remaining, free))])
+
+
+def rotation_slot_available(cap, entries_this_run):
+    """Rotation (S4) may free a slot only if a new entry can still be placed."""
+    return max(0, int(cap) - int(entries_this_run)) >= 1
+
+
+def strength_gap(strength_scores, base, quote):
+    """Directional strength gap ``base - quote``, or ``None`` if a leg is missing.
+
+    A leg absent from ``strength_scores`` means "unknown", NOT a neutral ``0.0``
+    (B4). Callers must treat ``None`` as an invalid candidate and drop it with
+    ``STRENGTH_MISSING`` — never fall back to ``.get(..., 0)``.
+    """
+    if base not in strength_scores or quote not in strength_scores:
+        return None
+    return strength_scores[base] - strength_scores[quote]
+
+
+def arbitrate_exposure(
+    candidates,
+    *,
+    pair_parts,
+    open_pos_by_oanda,
+    direction_by_oanda,
+    max_per_currency=0,
+    ccy_dir_guard=0,
+    reject_sink=None,
+):
+    """S3 (设计 §6.2) — directional guard + currency bucket in ONE pass.
+
+    Candidates are visited strongest-``FINAL`` first (``c[0] == -FINAL``
+    ascending). Each candidate is checked against BOTH enabled rules before any
+    running total is mutated, so a candidate dropped by either rule can never
+    block a later one (B5). Only survivors add their exposure to the totals.
+
+    Held-instrument candidates (flips / duplicates) are skipped entirely: their
+    currency exposure is already represented by the position, and a flip must
+    not be rejected by its own currency bucket (B6).
+
+    ``ccy_dir_guard`` (方向守卫) rejects a candidate whose side runs against the
+    net signed exposure on a shared currency (``CCY_DIR_CONFLICT``).
+    ``max_per_currency`` (币种桶) rejects when the currency count would exceed
+    the cap (``CCY_BUCKET``). Both default to 0 = off (legacy).
+    """
+    _do_guard = bool(ccy_dir_guard and ccy_dir_guard > 0)
+    _do_bucket = bool(max_per_currency and max_per_currency > 0)
+
+    signs = defaultdict(int)
+    unknown = set()
+    counts = defaultdict(int)
+    for oanda, is_open in open_pos_by_oanda.items():
+        if not is_open:
+            continue
+        parts = str(oanda).split("_")
+        if len(parts) < 2:
+            continue
+        base, quote = parts[0], parts[1]
+        if _do_bucket:
+            counts[base] += 1
+            counts[quote] += 1
+        if _do_guard:
+            s = dir_sign(direction_by_oanda.get(oanda))
+            if s == 0:
+                unknown.add(base)
+                unknown.add(quote)
+            else:
+                signs[base] += s
+                signs[quote] -= s
+
+    kept = []
+    for c in sorted(candidates, key=lambda c: c[0]):
+        oanda, pair, direction = c[3], c[2], c[4]
+        if open_pos_by_oanda.get(oanda, False):
+            kept.append(c)  # flip/duplicate: exposure already counted, never re-checked
+            continue
+        base, quote = pair_parts[pair]
+        s = dir_sign(direction)
+
+        # 1) direction guard — evaluated, not mutated, until both rules pass.
+        if _do_guard and s != 0:
+            hit = None
+            for ccy, want in ((base, s), (quote, -s)):
+                if ccy in unknown or (signs[ccy] and signs[ccy] * want < 0):
+                    hit = ccy
+                    break
+            if hit is not None:
+                if reject_sink is not None:
+                    reject_sink[id(c)] = "CCY_DIR_CONFLICT"
+                continue
+
+        # 2) currency bucket (direction-agnostic).
+        if _do_bucket:
+            if counts[base] + 1 > max_per_currency or counts[quote] + 1 > max_per_currency:
+                if reject_sink is not None:
+                    reject_sink[id(c)] = "CCY_BUCKET"
+                continue
+            counts[base] += 1
+            counts[quote] += 1
+
+        if _do_guard and s != 0:
+            signs[base] += s
+            signs[quote] -= s
+        kept.append(c)
+
+    return kept
+
+
+def advance_persistence(state, signals, *, cycle_ts, step_seconds):
+    """Advance the signal-age counters by one decision cycle (设计 §6.6).
+
+    ``state`` maps ``"PAIR|DIR"`` → ``{"pair","direction","count","last_cycle_ts"}``.
+    ``signals`` is an iterable of ``(pair, direction)`` observed THIS cycle.
+
+    A signal's count increments when its last cycle is the immediately preceding
+    one; it is HELD when the very same cycle is re-observed (a same-cycle restart
+    must not double-count); and it RESETS to 1 otherwise — a brand-new signal, or
+    one seen again after a skipped/missed cycle (R11). Signals absent this cycle
+    are dropped (a later reappearance therefore restarts at 1).
+
+    Pure: returns a fresh dict; ``state`` is not mutated. ``step_seconds`` is the
+    decision-cycle length used to tell "consecutive" from "gapped".
+    """
+    out = {}
+    for pair, direction in signals:
+        prev = state.get(f"{pair}|{direction}")
+        if prev is None:
+            count = 1
+        elif int(prev.get("last_cycle_ts", 0)) == int(cycle_ts):
+            count = int(prev.get("count", 1))  # same cycle → no double count
+        elif int(prev.get("last_cycle_ts", 0)) + int(step_seconds) == int(cycle_ts):
+            count = int(prev.get("count", 0)) + 1  # consecutive cycle
+        else:
+            count = 1  # skipped a cycle → reset (R11)
+        out[f"{pair}|{direction}"] = {
+            "pair": pair,
+            "direction": direction,
+            "count": count,
+            "last_cycle_ts": int(cycle_ts),
+        }
+    return out
+
+
+def persistence_gate_blocks(count, min_bars, *, is_flip, shadow):
+    """Should S2 (最短持续期闸门) BLOCK this candidate? (设计 §6.6)
+
+    * flips (risk-driven reversals) are always exempt → never blocked;
+    * ``min_bars <= 0`` disables the gate entirely (legacy, C2);
+    * a signal present ``>= min_bars`` consecutive cycles is let through;
+    * otherwise it is blocked — unless ``shadow`` is truthy, in which case the
+      would-be rejection is only recorded, not enforced (C3).
+    """
+    if is_flip:
+        return False
+    if not min_bars or min_bars <= 0:
+        return False
+    if int(count) >= int(min_bars):
+        return False
+    return not shadow
+
