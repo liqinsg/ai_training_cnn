@@ -357,6 +357,11 @@ def apply_strong_momentum_bonus(
     return min(max(units * 2, minimum), maximum)
 
 
+def verdict_blocks_momentum_bonus(verdict: Any) -> bool:
+    """NO_EDGE signals must not receive the strong-momentum x2 bonus."""
+    return isinstance(verdict, str) and "NO_EDGE" in verdict
+
+
 def _regime_mult(regime_d: Any, d_min_mult: float) -> float:
     """Scale sizing from the D regime only; W/M regimes are not trade inputs."""
     return _regime_mult_side(regime_d, 1.0, _clamp(d_min_mult, 0.0, 1.0))

@@ -8,6 +8,7 @@ from utils.prob_zone_sizing import (
     next_prob_rung_up,
     normalize_to_prob_factor,
     prob_tier_for_units,
+    verdict_blocks_momentum_bonus,
 )
 
 
@@ -66,3 +67,17 @@ def test_probability_factor_rungs_are_shared_by_normalization_and_pyramiding():
     assert next_prob_rung_up(2500, base_lot=10000, min_units=1000) == (5000, 2500)
     assert prob_tier_for_units(1250, 10000) == 1
     assert prob_tier_for_units(1, 4) == 1
+
+
+@pytest.mark.parametrize(
+    ("verdict", "blocked"),
+    [
+        ("NO_EDGE", True),
+        ("⚪ NO_EDGE", True),
+        ("MOMENTUM", False),
+        ("RANGE", False),
+        (None, False),
+    ],
+)
+def test_no_edge_verdict_blocks_momentum_bonus(verdict, blocked):
+    assert verdict_blocks_momentum_bonus(verdict) is blocked

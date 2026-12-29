@@ -101,6 +101,7 @@ from utils.prob_zone_sizing import (
     normalize_to_prob_factor,
     prob_tier_for_units,
     to_mc_key,
+    verdict_blocks_momentum_bonus,
 )
 from utils.risk_parity_sizing import (
     compute_risk_parity,
@@ -4449,7 +4450,16 @@ def main():
         _strong_momentum = any(
             is_strong_momentum_regime(_value) for _value in _regime_sources
         )
-        if _strong_momentum and size_units > 0:
+        if (
+            _strong_momentum
+            and size_units > 0
+            and verdict_blocks_momentum_bonus(plan.get("verdict"))
+        ):
+            log.info(
+                f"⏭️ STRONG_MOMENTUM BLOCKED — verdict={plan.get('verdict')} "
+                f"size={size_units} | {pair} {direction}"
+            )
+        elif _strong_momentum and size_units > 0:
             _base_units = int(size_units)
             _max_bonus_units = max(2 * DEFAULT_LOT_SIZE, _min_lot_norm)
             size_units = apply_strong_momentum_bonus(
