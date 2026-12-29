@@ -429,6 +429,9 @@ def test_d2_audit_rows_carry_all_fields():
     }
     for field in required:
         assert f'"{field}"' in SRC, f"audit field missing from bot source: {field}"
+    # `net_exposure_after` must be a per-candidate counterfactual vs the PRE-run
+    # book (fix 2026-12-29), not the post-run book re-added.
+    assert "_pre_run_open" in SRC and "_pre_run_dir" in SRC
 
 
 # ── F1 — rotation never evicts a pair flipped this run ───────────────────────

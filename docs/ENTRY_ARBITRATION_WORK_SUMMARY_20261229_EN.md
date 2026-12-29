@@ -88,28 +88,63 @@ On a failed/reduced reverse order the bot re-queried the position; an exception 
 
 ## 6. Configuration reference
 
-| Key                           | Default                               | Effect / reversibility                                                                                                                                      |
-| ----------------------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MAX_ENTRIES`               | profile `MAX_ENTRIES_THIS_RUN` (=3) | Single-run NEW-entry quota. Priority: CLI `-m/--max-entries` > `run.env MAX_ENTRIES` > profile > default 3. **Never falls back to `MAX_OPEN`.** |
-| `MAX_OPEN`                  | 10                                    | Concurrent capacity (unchanged).                                                                                                                            |
-| `MAX_PER_CURRENCY`          | 3                                     | Currency bucket cap (existing).                                                                                                                             |
-| `CCY_DIR_GUARD`             | 1                                     | Directional guard on/off (existing).                                                                                                                        |
-| `ROUTER_FLIP_EXEMPT`        | 0                                     | 1 = flips exempt from the single-run quota (old behaviour = 0).                                                                                             |
-| `ROUTER_CONFLICT_KEEP_BEST` | 0                                     | 1 = guard keeps the best of a same-quote group instead of clearing the group.                                                                               |
-| `MIN_SIGNAL_PERSIST_BARS`   | 0                                     | Gate off (legacy). `>0` enables the N-cycle persistence gate.                                                                                             |
-| `MIN_SIGNAL_PERSIST_SHADOW` | 1                                     | With N>0: record would-be rejections only, do not block.                                                                                                    |
+Two columns are kept **separate on purpose** (review 2026-12-29): the **code
+default** (what the bot does with no `run.env`) is not the same as the **effective
+value now** (what the checked-in `run.env` sets). They differ for
+`MAX_PER_CURRENCY` and `CCY_DIR_GUARD`.
 
-**Config priority invariant:** `CLI > run.env > config profile > code default`; 0/negative = unset.
+| Key | Code default | Effective now (`run.env`) | Effect / reversibility |
+| --- | --- | --- | --- |
+| `MAX_ENTRIES` | **1** | 1 (unset → default) | Single-run NEW-entry quota. Priority: CLI `-m/--max-entries` > `run.env MAX_ENTRIES` > default 1. The profile `MAX_ENTRIES_THIS_RUN` axis is **not consulted** (see §7). **Never falls back to `MAX_OPEN`.** |
+| `MAX_OPEN` | 10 | 10 | Concurrent capacity (unchanged). |
+| `MAX_PER_CURRENCY` | **0 (off / unlimited)** | **3** | `0` = no per-currency cap; `>0` caps net units per currency. |
+| `CCY_DIR_GUARD` | **0 (off)** | **1** | `0` disables the directional currency guard; `>0` enables it. |
+| `ROUTER_FLIP_EXEMPT` | 0 | 0 | 1 = flips exempt from the single-run quota (old behaviour = 0). |
+| `ROUTER_CONFLICT_KEEP_BEST` | 0 | 0 | 1 = guard keeps the best of a same-quote group instead of clearing the group. |
+| `MIN_SIGNAL_PERSIST_BARS` | 0 | 0 | Gate off (legacy). `>0` enables the N-cycle persistence gate. |
+| `MIN_SIGNAL_PERSIST_SHADOW` | 1 | 1 | With N>0: record would-be rejections only, do not block. |
 
-**Reversibility:** every new behaviour defaults to the old one. Bug fixes (ranking, quota truncation) carry no switch (rollback = `revert`, or set `MAX_ENTRIES` large).
+**Config priority invariant:** `CLI > run.env > config profile > code default`.
 
-## 7. Deviations / decisions (please confirm)
+**`0` is not uniformly "unset" — the semantics differ per key:**
 
-1. **demo/live unified (this revision).** Per instruction, the entry logic no longer branches on `--live`:
-   - The former `MAX_ENTRIES_LIVE` / `MAX_ENTRIES_DEMO` axis is **removed**; a single `MAX_ENTRIES` axis applies to both. Priority: `CLI -m/--max-entries` > `run.env MAX_ENTRIES` > profile `MAX_ENTRIES_THIS_RUN` (=3) > default 3.
-   - Arbitration artifact filenames drop the environment suffix: `logs/entry_arbitration_{profile}.jsonl`, `logs/signal_persist_{profile}.json`.
-   - **Unchanged:** the `--live` flag still selects the broker *account/endpoint*; only the *decision logic* is unified. This supersedes design §7.2 (which specified the LIVE/DEMO axis).
-2. **Audit completeness (D2).** The audit row now also emits `net_exposure_after` (net signed exposure if the candidate were accepted) and `quote_ts_ms` (reserved for future snapshot alignment), alongside the full §8 field set.
+- `MAX_ENTRIES = 0` / negative → *unset* → falls through to the code default (1);
+- `MAX_PER_CURRENCY = 0` → *cap disabled* (unlimited);
+- `CCY_DIR_GUARD = 0` → *guard off*;
+- `MIN_SIGNAL_PERSIST_BARS = 0` → *gate off*.
+
+**Reversibility:** every new behaviour defaults to the old one. Bug fixes (ranking,
+quota truncation) carry no switch (rollback = `revert`).
+
+## 7. Deviations / decisions
+
+1. **demo/live unified — quota frozen at 1 (this revision).** Per instruction, the
+   entry logic no longer branches on `--live`:
+   - The former `MAX_ENTRIES_LIVE` / `MAX_ENTRIES_DEMO` axis is **removed**; a single
+     `MAX_ENTRIES` axis applies to both. Priority: `CLI -m/--max-entries` >
+     `run.env MAX_ENTRIES` > default **1**.
+   - **Unified value = 1** (conservative — review decision 2026-12-29). The profile
+     `MAX_ENTRIES_THIS_RUN` (=3) is **not consulted**, so LIVE and DEMO share one value
+     instead of the old LIVE=1 / DEMO=3 split. (An earlier draft of this revision fell
+     back to the profile value 3, which would have silently raised the LIVE cap from 1
+     to 3; corrected here.)
+   - Arbitration artifact filenames drop the environment suffix:
+     `logs/entry_arbitration_{profile}.jsonl`, `logs/signal_persist_{profile}.json`.
+   - **Unchanged:** the `--live` flag still selects the broker *account/endpoint*; only
+     the *decision logic* is unified. This supersedes design §7.0–§7.2 (the
+     `MAX_ENTRIES_LIVE` / `MAX_ENTRIES_DEMO` env axis and its priority).
+2. **Audit completeness (D2).** The audit row emits `net_exposure_after` — the net
+   signed currency exposure **if the candidate were accepted, relative to the PRE-run
+   book** (a held-pair flip replaces its own pre-run leg first) — plus `quote_ts_ms`
+   (reserved for future snapshot alignment) and the full §8 field set.
+   - **Corrected 2026-12-29:** the value is now computed from a **pre-run snapshot**.
+     The earlier version based it on the *post-run* book and then re-added the
+     candidate; because this-run NEW entries do not register their direction,
+     `net_ccy_signs` silently dropped them from the base, so the figure was neither the
+     true post-run exposure nor an independent per-candidate counterfactual. The
+     pre-run base fixes both and makes each row independent.
+   - `quote_ts_ms` is currently a hard-coded `null` (reserved), so it does **not** yet
+     provide market-snapshot alignment evidence.
 
 ## 8. Audit / observability
 
@@ -137,7 +172,13 @@ Notes:
 
 - **TP trigger geometry** is untouched (as flagged in review): the low TP-trigger rate still needs a separate pass.
 - Rotation and the Stage C gate need a **real-run observation** window (metrics: block rate, post-hoc win rate of blocked candidates) before scaling from shadow to enforce.
-- The two safety fixes (F1/F2) are covered by source/AST assertions, not by an end-to-end runnable scenario (the bot cannot be imported in tests due to config/API side effects).
+- The two safety fixes (F1/F2) **and** the `net_exposure_after` audit fix (D2) are
+  covered by **source/AST assertions only**, not by an end-to-end runnable scenario —
+  the bot cannot be imported in tests (config/API side effects). In particular, no test
+  simulates a post-flip query exception or a same-run rotation picking a just-flipped
+  pair through the full execution path.
+- `quote_ts_ms` is a reserved hard-coded `null`; it provides no market-snapshot
+  alignment evidence yet.
 
 ## 11. Rollback
 
@@ -149,7 +190,9 @@ Notes:
 
 ### Review checklist
 
-- [ ] Confirm the **demo/live unification** (§7.1) is the intended scope (quota axis + artifact filenames), and that `--live` still selecting the account is expected.
+- [ ] Confirm the **demo/live unification** (§7.1) is intended at the conservative value **1** for both legs (profile `MAX_ENTRIES_THIS_RUN` no longer consulted), and that `--live` still selecting the account is expected.
+- [ ] Confirm `net_exposure_after` is now a **pre-run per-candidate counterfactual** (§7.2).
 - [ ] Confirm the **audit** field set (§8) is sufficient for D2.
 - [ ] Confirm the two **safety fixes** (§5) match the reported symptoms.
+- [ ] Note that F1/F2/D2 remain **source-assertion-covered only** (§10).
 - [ ] Agree the **shadow-first rollout** (§9 / §10) for Stage C.

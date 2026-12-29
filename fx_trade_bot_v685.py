@@ -175,7 +175,7 @@ parser.add_argument(
     "--max-entries",
     type=int,
     default=None,
-    help="Max signals to enter per cycle; overrides PROFILE's MAX_ENTRIES_THIS_RUN",
+    help="Max NEW entries per cycle (single-run quota); overrides run.env MAX_ENTRIES",
 )
 parser.add_argument("--timeframe", type=str, default="15m", choices=["15m", "1H", "H4"])
 parser.add_argument("--confluence", action="store_true", default=None)
@@ -1731,17 +1731,37 @@ except ValueError as exc:
     parser.error(str(exc))
 
 _ENV_LABEL = "LIVE" if LIVE_MODE else "DEMO"
-_cfg_lot = cfg_bot("DEFAULT_LOT_SIZE", 10000)
-_lot_source = "config"
-DEFAULT_LOT_SIZE = _cfg_lot
-_env_lot_key = "LIVE_LOT_SIZE" if LIVE_MODE else "DEMO_LOT_SIZE"
-_env_lot_raw = os.getenv(_env_lot_key)
-if _env_lot_raw is not None:
+
+# The minimum lot rung is environment-specific (live stays small; demo uses a
+# large base). Resolved first: base_lot is DERIVED from it (see below).
+_MIN_LOT_KEY = "MIN_LOT_LIVE" if LIVE_MODE else "MIN_LOT_DEMO"
+PROB_ZONE_CFG["MIN_LOT"] = PROB_ZONE_CFG.get(_MIN_LOT_KEY, 1 if LIVE_MODE else 1000)
+log.info(f"🎚️ Probability min lot: {PROB_ZONE_CFG['MIN_LOT']} units [{_ENV_LABEL}]")
+
+# base_lot = MIN_LOT × coefficient (ONE knob per environment), so the two can never
+# drift: demo 1000u × 10 = 10000u, live 1u × 20 = 20u.
+# Priority: CLI --lots (absolute base_lot) > run.env [LOT_COEFF_*] > config > default.
+_COEFF_KEY = "LOT_COEFF_LIVE" if LIVE_MODE else "LOT_COEFF_DEMO"
+_COEFF_DEFAULT = 20 if LIVE_MODE else 10
+try:
+    _lot_coeff = int(float(PROB_ZONE_CFG.get(_COEFF_KEY, _COEFF_DEFAULT)))
+except (TypeError, ValueError):
+    _lot_coeff = _COEFF_DEFAULT
+if _lot_coeff <= 0:
+    _lot_coeff = _COEFF_DEFAULT
+_coeff_source = "config"
+_env_coeff_raw = os.getenv(_COEFF_KEY)
+if _env_coeff_raw is not None and _env_coeff_raw.strip():
     try:
-        DEFAULT_LOT_SIZE = int(_env_lot_raw)
-        _lot_source = f"run.env [{_env_lot_key}]"
+        _v = int(float(_env_coeff_raw))
+        if _v > 0:
+            _lot_coeff = _v
+            _coeff_source = f"run.env [{_COEFF_KEY}]"
     except ValueError:
         pass
+_min_lot_units = int(float(PROB_ZONE_CFG.get("MIN_LOT", 1) or 1))
+DEFAULT_LOT_SIZE = max(1, _min_lot_units * _lot_coeff)
+_lot_source = f"MIN_LOT({_min_lot_units}) × coeff({_lot_coeff}) [{_coeff_source}]"
 if args.lots is not None:
     DEFAULT_LOT_SIZE = args.lots
     _lot_source = "CLI --lots"
@@ -1751,11 +1771,6 @@ log.info(
     f"📦 Lot size (base_lot): {DEFAULT_LOT_SIZE} units "
     f"[OANDA units, NOT standard lots] (source: {_lot_source})"
 )
-
-# The minimum probability-factor rung is environment-specific.
-_MIN_LOT_KEY = "MIN_LOT_LIVE" if LIVE_MODE else "MIN_LOT_DEMO"
-PROB_ZONE_CFG["MIN_LOT"] = PROB_ZONE_CFG.get(_MIN_LOT_KEY, 1 if LIVE_MODE else 1000)
-log.info(f"🎚️ Probability min lot: {PROB_ZONE_CFG['MIN_LOT']} units [{_ENV_LABEL}]")
 
 _prof = get_oanda_profile("live" if LIVE_MODE else "practice")
 api = _prof["oanda_client"]
@@ -1809,10 +1824,11 @@ if DRY_RUN_MODE:
     )
 # Entry cap per cycle (single-run NEW-entry quota, NOT the concurrency cap).
 # demo/live 一视同仁: a single quota axis, NOT branched on --live.
-# Priority: CLI -m/--max-entries > run.env [MAX_ENTRIES]
-#           > profile MAX_ENTRIES_THIS_RUN > code default (3).
+# Priority: CLI -m/--max-entries > run.env [MAX_ENTRIES] > code default (1).
+# The profile MAX_ENTRIES_THIS_RUN axis is intentionally NOT consulted here so both
+# legs share ONE conservative value (review decision 2026-12-29: unify at 1).
 # 0 or negative = unset; never falls back to MAX_OPEN.
-_DEFAULT_ENTRIES = 3
+_DEFAULT_ENTRIES = 1
 _env_entries = os.getenv("MAX_ENTRIES")
 
 
@@ -1826,8 +1842,6 @@ def _resolve_max_entries():
                 return _v, "run.env [MAX_ENTRIES]"
         except ValueError:
             pass
-    if MAX_ENTRIES_THIS_RUN and int(MAX_ENTRIES_THIS_RUN) > 0:
-        return int(MAX_ENTRIES_THIS_RUN), "profile MAX_ENTRIES_THIS_RUN"
     return _DEFAULT_ENTRIES, "default"
 
 
@@ -4606,6 +4620,12 @@ def main():
         for _o, _is_open in open_pos_by_oanda.items()
         if _is_open
     }
+    # [审计 §8] 本轮执行前的持仓快照, 供 net_exposure_after 逐候选反事实计算。
+    # 基准必须取"执行前"账本: 若取执行后账本, 本轮新开仓方向未登记(_direction_by_oanda
+    # 只写反手), net_ccy_signs 读不到会漏掉本轮其它新开仓, 逐候选再加自身一次得到既不对齐
+    # 也不独立的值(评审 2026-12-29)。以执行前为基准, 每个候选"若接受"的结果互相独立。
+    _pre_run_open = dict(open_pos_by_oanda)
+    _pre_run_dir = dict(_direction_by_oanda)
     _guard_on = bool(CCY_DIR_GUARD and CCY_DIR_GUARD > 0)
     _bucket_on = bool(MAX_PER_CURRENCY and MAX_PER_CURRENCY > 0)
     if _guard_on or _bucket_on:
@@ -5218,20 +5238,21 @@ def main():
 
     # ─── §8 · 入场仲裁审计 (每候选一行 JSONL) ─────────────────────────────────
     _audit_ts = datetime.now(timezone.utc).isoformat()
-    _net_signs, _ = net_ccy_signs(open_pos_by_oanda, _direction_by_oanda)
+    _net_signs, _ = net_ccy_signs(_pre_run_open, _pre_run_dir)
     _audit_records = []
     for _c in _arb_candidates:
         _cid = id(_c)
         _pair = _c[2]
         _base, _quote = pair_parts.get(_pair, ("", ""))
         _sp = _score_parts_by_pair.get(_pair, {})
-        # net signed exposure IF this candidate were accepted; a held-pair flip
-        # replaces its own leg first (设计 §8 `net_exposure_after`).
+        # net signed exposure IF this candidate were accepted, relative to the
+        # PRE-run book so each candidate is an independent counterfactual. A
+        # held-pair flip replaces its own pre-run leg first (设计 §8).
         _net_after = dict(_net_signs)
         _csgn = dir_sign(_c[4])
         if _csgn != 0:
-            if open_pos_by_oanda.get(_c[3], False):
-                _old = dir_sign(_direction_by_oanda.get(_c[3]))
+            if _pre_run_open.get(_c[3], False):
+                _old = dir_sign(_pre_run_dir.get(_c[3]))
                 _net_after[_base] = _net_after.get(_base, 0) - _old
                 _net_after[_quote] = _net_after.get(_quote, 0) + _old
             _net_after[_base] = _net_after.get(_base, 0) + _csgn

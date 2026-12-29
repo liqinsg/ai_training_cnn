@@ -66,6 +66,9 @@ PROB_ZONE_DEFAULTS: Dict = {
     # 环境相关手数下限（bot 启动时按 live/demo 选定 MIN_LOT）
     "MIN_LOT_LIVE": 1,
     "MIN_LOT_DEMO": 1000,
+    # 环境相关手数系数：base_lot = MIN_LOT × LOT_COEFF（demo 1000×10=10000, live 1×20=20）
+    "LOT_COEFF_LIVE": 20,
+    "LOT_COEFF_DEMO": 10,
     "MIN_TP_PIPS": 80,
     # 开仓门控：MC 对齐概率低于该值 → skip
     "REQUIRE_ALIGNED": True,
