@@ -431,6 +431,32 @@ def test_d2_audit_rows_carry_all_fields():
         assert f'"{field}"' in SRC, f"audit field missing from bot source: {field}"
 
 
+# ── F1 — rotation never evicts a pair flipped this run ───────────────────────
+
+def test_f1_rotation_excludes_just_flipped_pairs():
+    # The S4 eviction pool must be filtered by `flipped_this_run` (§6.3): a pair
+    # reversed this run must not be evicted by the SAME run's rotation.
+    assert "flipped_this_run" in SRC
+    tree = ast.parse(SRC)
+    main = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main"
+    )
+    # `_rot_pool` (the filtered pool) must exist and be the source of the pick.
+    assert any(
+        isinstance(n, ast.Name) and n.id == "_rot_pool" for n in ast.walk(main)
+    ), "rotation must draw the weakest holding from a filtered pool"
+
+
+# ── F2 — a failed post-flip position query stays conservative ────────────────
+
+def test_f2_failed_post_flip_query_keeps_original_position():
+    # A query exception must NOT be folded into "position closed" — it must keep
+    # the original position on the book so S3/S5/S6 never pass a conflicting new
+    # entry on a stale snapshot (§6.4 约束 3).
+    assert "_query_ok" in SRC
+    assert "not _query_ok" in SRC
+
+
 if __name__ == "__main__":  # pragma: no cover
     import pytest
 

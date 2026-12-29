@@ -254,4 +254,3 @@ def persistence_gate_blocks(count, min_bars, *, is_flip, shadow):
     if int(count) >= int(min_bars):
         return False
     return not shadow
-

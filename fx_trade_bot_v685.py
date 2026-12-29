@@ -4657,6 +4657,7 @@ def main():
     executed_in_this_run = set()
     entries_this_run = 0
     flip_count_this_run = 0  # [Stage A · §6.4] 反手执行计数(纯审计, 不参与任何 cap)
+    flipped_this_run = set()  # [Stage A · §6.3] 本轮已反手的 pair(禁被同轮轮换换出)
 
     # [Stage A · §8] 审计: 逐候选记录 decision / order_result / was_flip /
     # counts_toward_cap。rank/reason 由 S1 快照与各阶段填充, 循环结束后落 JSONL。
@@ -5002,6 +5003,7 @@ def main():
         # Harmless here (this pair's reverse is placed in THIS iteration), but
         # keeps the "every successful close ⇒ closed_this_run" invariant true.
         closed_this_run.add(oanda)
+        flipped_this_run.add(oanda)  # §6.3: 本轮反手过的 pair 不得被同轮轮换换出
         # [方案 C2] 反手已提交: 给该 pair 写一段短冷却, 冷却期内不再 flip(见信号
         # 阶段 FLIP_LOCK_HOURS 检查) —— 抑制震荡反转期的反复反手 churn。
         if FLIP_LOCK_HOURS and FLIP_LOCK_HOURS > 0:
@@ -5040,11 +5042,23 @@ def main():
             try:
                 _still, _ = get_open_position(api, OANDA_ACCOUNT_ID, oanda)
                 _is_open_now = _still == PositionStatus.OPEN
-            except Exception:
+                _query_ok = True
+            except Exception as _qe:
+                # 查询异常绝不能折算为「已平仓」: 若券商实际仍留有旧仓, 后续新候选
+                # 会在错误的持仓快照上通过敞口检查。保守假设旧仓仍在原方向(或已被
+                # 恢复), 由 S3/S5/S6 基于此拒绝冲突新开仓 (设计 §6.4 约束 3)。
+                _query_ok = False
                 _is_open_now = False
-            if _is_open_now:
+                log.warning(
+                    f"⚠️ {pair} ({oanda}): post-flip position query failed "
+                    f"({type(_qe).__name__}) — conservatively keeping the ORIGINAL "
+                    f"position on the book"
+                )
+            if _is_open_now or not _query_ok:
+                _was_on_book = bool(open_pos_by_oanda.get(oanda, False))
                 open_pos_by_oanda[oanda] = True
-                open_pos_count += 1
+                if not _was_on_book:
+                    open_pos_count += 1
                 if _restore_spec:
                     _direction_by_oanda[oanda] = _restore_spec["direction"]
             else:
@@ -5087,11 +5101,26 @@ def main():
             _best = max(_fresh, key=lambda c: c[1])  # c[1] == FINAL
             _best_final, _best_pair = float(_best[1]), _best[2]
 
-            # 选最弱持仓 (当轮 FINAL 最低)
-            _weak_oanda, _weak = min(held_scores.items(), key=lambda kv: kv[1]["final"])
-            _weak_final = float(_weak["final"])
+            # 选最弱持仓 (当轮 FINAL 最低)。§6.3: 不得换出本轮刚反手的 pair
+            # (否则可能刚反手完又被同轮轮换关掉, 造成无谓 churn), 也不换已不在
+            # 账本上的 pair。池空 ⇒ 无可换出者, 直接放弃本次轮换。
+            _rot_pool = {
+                _o: _v
+                for _o, _v in held_scores.items()
+                if _o not in flipped_this_run and open_pos_by_oanda.get(_o, False)
+            }
+            if not _rot_pool:
+                log.info(
+                    "🔁 ROTATION SKIP: no eligible holding to evict "
+                    "(all just-flipped/closed this run)"
+                )
+            _weak_oanda, _weak = (
+                min(_rot_pool.items(), key=lambda kv: kv[1]["final"])
+                if _rot_pool else (None, None)
+            )
+            _weak_final = float(_weak["final"]) if _weak else float("inf")
 
-            if _best_final >= _weak_final + ROTATION_DELTA:
+            if _weak is not None and _best_final >= _weak_final + ROTATION_DELTA:
                 # 最小持有时间保护
                 _bars_held = 0.0
                 _ot = _weak.get("open_time") or ""
