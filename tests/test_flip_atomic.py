@@ -220,7 +220,7 @@ def _call_names(node):
 def _exec_loop():
     """The S3b flip-execution loop — the one that consults ``_flip_exec_plan``.
 
-    Stage A (docs/ENTRY_ARBITRATION_FINAL_DESIGN.md §5) split the single Step-7
+    Stage A (docs/entry_arbitration/ENTRY_ARBITRATION_FINAL_DESIGN.md §5) split the single Step-7
     ``for ... in all_candidates:`` loop into S3b (flips) / S4 (rotation) /
     S5 (truncate) / S6 (new entries). The naked-short contract now lives in the
     S3b flip loop: it is the only loop that evaluates ``_flip_exec_plan`` and

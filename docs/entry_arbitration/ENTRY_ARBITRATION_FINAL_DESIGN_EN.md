@@ -231,7 +231,12 @@ A single pass matters: with two separate passes, a candidate rejected by the sec
 
 ## 7. Configuration Matrix
 
-### 7.0 Key correction: demo/live share the same profile
+> **[Erratum 2026-12-29 · superseded by the implementation]** Sections 7.0–7.2 below (and Appendix #4/#5) describe an **early approach**: adding two environment scalars `MAX_ENTRIES_LIVE` / `MAX_ENTRIES_DEMO` selected by `--live`.
+> **That approach was not adopted.** The implementation is: **drop the live/demo axis and the profile `MAX_ENTRIES_THIS_RUN` axis, unifying both legs at the default `MAX_ENTRIES=1`**, with priority `CLI -m/--max-entries > run.env[MAX_ENTRIES] > code default 1`, and **no path falls back to `MAX_OPEN`**.
+> Code basis: `_resolve_max_entries()` in `fx_trade_bot_v685.py` (`MAX_ENTRIES_LIVE/DEMO` were never implemented); the runtime effective value is in `ENTRY_ARBITRATION_WORK_SUMMARY_20261229_EN.md §7`.
+> Sections 7.0–7.2 below are retained as a decision-process record only and **must not be used for acceptance**.
+
+### 7.0 Key correction: demo/live share the same profile (historical approach, see erratum above)
 
 Verify `launch_dual_bot.sh:123-131`: **the demo and live legs use the same `-p <PROFILE>`, with only the live leg adding `--live`**. Therefore:
 
@@ -280,11 +285,14 @@ At startup, the **effective value + source** of every quota-related quantity mus
 
 ## 8. Audit Fields
 
-One JSONL line per candidate (`logs/entry_arbitration_{profile}_{env}.jsonl`), fields:
+One JSONL line per candidate (`logs/entry_arbitration_{profile}.jsonl`; demo/live **share one file**), fields:
+
+> **Convention (PATH UNIFICATION)**: the path carries **only the profile suffix, never an env suffix** — demo/live run the same logic and write the same file; environment/account differences are distinguished by the in-record `env` / `account_id` fields rather than by splitting files.
 
 | Field | Description |
 |---|---|
 | `ts` / `snapshot_run_id` | time / current run ID |
+| `env` / `account_id` | environment (`live`/`demo`) / OANDA account id — both legs write the same file, these two fields distinguish the source |
 | `pair` / `oanda` / `direction` | identity |
 | `final` | original `FINAL` |
 | `rank` | S1 ranking position |
@@ -331,6 +339,10 @@ Merely "producing comparison logs" is not enough to judge good or bad; metrics m
 - **post-hoc win rate of blocked candidates** (look back at the future N-bar price/FINAL to judge whether blocking was "right");
 - **False-kill rate** (proportion blocked but post-hoc winners) — especially B2/D1 may wrongly block new positions during choppy periods;
 - **Flip-exemption impact** = the difference in the number of new entries let through with the flip exemption on/off.
+
+**Persistence (`MIN_SIGNAL_PERSIST_BARS` gate; enforce and shadow are decoupled)**: whenever `MIN_SIGNAL_PERSIST_BARS>0`, one line per candidate is written to `logs/persist_shadow_{profile}.jsonl` with fields `ts / cycle_ts / env / account_id / pair / oanda / direction / final / count / min_bars / is_flip / would_block / enforced`. This persistence is **independent of `MIN_SIGNAL_PERSIST_SHADOW`** (which only decides whether `would_block` becomes `enforced`), so "**live enforcement + shadow detail**" can run simultaneously:
+- **Rejection rate** = `Σenforced / total rows` (this gate's basis);
+- **False-kill rate / post-hoc win rate of blocked candidates** = take the `would_block=true` rows and join them to future N-bar prices offline.
 
 Threshold: only when the false-kill rate is below the threshold and the post-hoc win rate of blocked candidates is significantly lower than that of let-through candidates may we scale up from shadow to small-size live.
 
@@ -418,8 +430,8 @@ The repository has **pre-existing failing tests** (not introduced by this change
 | 1 | Form | Converge existing four stages into one arbiter | Agreed |
 | 2 | Full strength matrix | Not introduced | Agreed |
 | 3 | Max capacity | Keep 10 | Agreed |
-| 4 | Entries/run | live=1, demo=3 (per run) | Agreed |
-| 5 | Where | Environment axis (`MAX_ENTRIES_LIVE/DEMO` + `--live`), not profile/CLI | Agreed |
+| 4 | Entries/run | ~~live=1, demo=3 (per run)~~ → **unified live=demo=1 (superseded by implementation, see §7 erratum)** | Superseded |
+| 5 | Where | ~~Environment axis (`MAX_ENTRIES_LIVE/DEMO` + `--live`), not profile/CLI~~ → **single `MAX_ENTRIES` (CLI > run.env > default 1), not profile/CLI** | Superseded |
 | 6 | Min persist | Add `MIN_SIGNAL_PERSIST_BARS` (default off, prior N=2) | Agreed |
 | 7 | Flip quota | Does not consume new-entry quota; still subject to the direction guard | Agreed |
 | 8 | Conflict | Keep best compatible, via the direction guard | Agreed |

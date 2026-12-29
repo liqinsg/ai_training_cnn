@@ -228,7 +228,12 @@ approved ──► exec loop（Top-K 硬约束，flip 不占新名额）──�
 
 ## 7. 配置矩阵
 
-### 7.0 关键修正：demo/live 共用同一 profile
+> **[勘误 2026-12-29 · 已由实现取代 superseded]** 本节 7.0–7.2（及附录 #4/#5）描述的是**早期方案**：新增 `MAX_ENTRIES_LIVE` / `MAX_ENTRIES_DEMO` 两个环境标量、按 `--live` 分轴。
+> **该方案最终未采用**。实现为：**删除 live/demo 分轴与 profile 的 `MAX_ENTRIES_THIS_RUN` 轴，两腿统一默认 `MAX_ENTRIES=1`**，优先级 `CLI -m/--max-entries > run.env[MAX_ENTRIES] > 代码默认 1`，**任何路径不回落 `MAX_OPEN`**。
+> 代码依据：`fx_trade_bot_v685.py` 的 `_resolve_max_entries()`（`MAX_ENTRIES_LIVE/DEMO` 从未实现）；运行时生效值见 `ENTRY_ARBITRATION_WORK_SUMMARY_20261229_EN.md §7`。
+> 下方 7.0–7.2 仅作为决策过程留档，**不得再据此验收**。
+
+### 7.0 关键修正：demo/live 共用同一 profile（历史方案，见上方勘误）
 
 核查 `launch_dual_bot.sh:123-131`：**demo 与 live 两条腿使用同一个 `-p <PROFILE>`，仅 live 腿加 `--live`**。因此：
 
@@ -277,11 +282,14 @@ ROUTER_CONFLICT_KEEP_BEST: run.env > 默认 0
 
 ## 8. 审计字段
 
-每个候选一行 JSONL（`logs/entry_arbitration_{profile}_{env}.jsonl`），字段：
+每个候选一行 JSONL（`logs/entry_arbitration_{profile}.jsonl`；demo/live **同文件**），字段：
+
+> **口径（PATH UNIFICATION）**：路径**只带 profile 后缀，不带 env 后缀**——demo/live 是同一条运行逻辑，写同一文件；环境/账户差异由记录内的 `env` / `account_id` 字段区分，而非拆文件。
 
 | 字段 | 说明 |
 |---|---|
 | `ts` / `snapshot_run_id` | 时间 / 本轮 ID |
+| `env` / `account_id` | 运行环境（`live`/`demo`）/ OANDA 账户号——两腿写同一文件，用这两个字段区分来源 |
 | `pair` / `oanda` / `direction` | 身份 |
 | `final` | 原 `FINAL` |
 | `rank` | S1 排序名次 |
@@ -328,6 +336,10 @@ ROUTER_CONFLICT_KEEP_BEST: run.env > 默认 0
 - **被拦候选事后胜率**（用未来 N bar 的价格/FINAL 回看，判断被拦是否"拦对了"）；
 - **误杀率**（被拦但事后为赢的比例）——尤其 B2/D1 在震荡期可能误挡新仓；
 - **反手豁免影响** = 放行新开数在开启/关闭 flip 豁免下的差异。
+
+**落盘（`MIN_SIGNAL_PERSIST_BARS` 闸门，实仓与影子解耦）**：只要 `MIN_SIGNAL_PERSIST_BARS>0`，每个候选一行写入 `logs/persist_shadow_{profile}.jsonl`，字段 `ts / cycle_ts / env / account_id / pair / oanda / direction / final / count / min_bars / is_flip / would_block / enforced`。该落盘**与 `MIN_SIGNAL_PERSIST_SHADOW` 无关**（后者只决定 `would_block` 是否变成 `enforced`），故可"**实仓拦截 + 影子明细**"同时进行：
+- **拦截率** = `Σenforced / 总行数`（本闸门口径）；
+- **误杀率 / 被拦候选事后胜率** = 取 `would_block=true` 的行 join 未来 N bar 价格离线计算。
 
 门槛：误杀率低于阈值、且被拦候选事后胜率显著低于放行候选，方可从 shadow 放量到微仓实盘。
 
@@ -415,8 +427,8 @@ ROUTER_CONFLICT_KEEP_BEST: run.env > 默认 0
 | 1 | 目标形态 Form | 收敛现有四段为单一仲裁入口 Converge existing four stages into one arbiter | 已同意 Agreed |
 | 2 | 全市场强弱矩阵 Full strength matrix | 不引入 Not introduced | 已同意 Agreed |
 | 3 | 并发容量 Max capacity | 维持 10 Keep 10 | 已同意 Agreed |
-| 4 | 单轮名额 Entries/run | live=1, demo=3（按轮 per run） | 已同意 Agreed |
-| 5 | 名额控制位置 Where | 环境轴（`MAX_ENTRIES_LIVE/DEMO` + `--live`），非 profile/CLI Env-axis, not profile/CLI | 已同意 Agreed |
+| 4 | 单轮名额 Entries/run | ~~live=1, demo=3（按轮 per run）~~ → **统一 live=demo=1（实现取代，见 §7 勘误）** | 已被取代 Superseded |
+| 5 | 名额控制位置 Where | ~~环境轴（`MAX_ENTRIES_LIVE/DEMO` + `--live`），非 profile/CLI~~ → **单一 `MAX_ENTRIES`（CLI > run.env > 默认 1），非 profile/CLI** | 已被取代 Superseded |
 | 6 | 最短持续期 Min persist | 新增 `MIN_SIGNAL_PERSIST_BARS`（默认关，先验 N=2） | 已同意 Agreed |
 | 7 | 反手名额 Flip quota | 不占新名额，但受方向守卫约束 Exempt from quota, not from guard | 已同意 Agreed |
 | 8 | 冲突消解 Conflict | 经方向守卫保留最高分兼容者 Keep best via direction guard | 已同意 Agreed |

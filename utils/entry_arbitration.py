@@ -1,6 +1,6 @@
 """Pure, side-effect-free helpers for single-run entry arbitration.
 
-Stage A of `docs/ENTRY_ARBITRATION_FINAL_DESIGN.md` (v1.4). Every function here
+Stage A of `docs/entry_arbitration/ENTRY_ARBITRATION_FINAL_DESIGN.md` (v1.4). Every function here
 is deterministic given its arguments, so it can be unit-tested without importing
 the bot (which fires config/API side effects).
 

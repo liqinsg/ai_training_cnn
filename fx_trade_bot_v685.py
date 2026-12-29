@@ -438,7 +438,6 @@ log.info(
     f"(source: {_persist_bars_source}) | SHADOW: "
     f"{'on (record only)' if MIN_SIGNAL_PERSIST_SHADOW else 'off (enforce)'}"
 )
-MAX_ENTRIES_THIS_RUN = P["MAX_ENTRIES_THIS_RUN"]
 MIN_CONVICTION = P["MIN_CONVICTION"]
 # Direction/rank gate. Priority: CLI (none exposed yet) > run.env MIN_GAP > PROFILE.
 MIN_GAP = P["MIN_GAP"]
@@ -2753,6 +2752,30 @@ def _save_signal_persist(path, state):
         log.warning(f"⚠️ signal-persist save failed ({type(e).__name__}): {e}")
 
 
+def _persist_shadow_path(logs_dir, profile_label):
+    """Shadow-detail path: ``logs/persist_shadow_{profile}.jsonl`` (§9.1).
+
+    Written whenever ``MIN_SIGNAL_PERSIST_BARS>0`` — independent of the
+    enforce/shadow switch — so 拦截率/误杀率 can be evaluated offline even while the
+    gate is enforcing. demo/live 一视同仁: no environment suffix (PATH UNIFICATION).
+    """
+    _safe = re.sub(r"[^\w\-]+", "_", str(profile_label).strip().lower()).strip("_")
+    return Path(logs_dir) / f"persist_shadow_{_safe}.jsonl"
+
+
+def _write_persist_shadow(path, rows):
+    """Append one JSONL row per persist-gate candidate (§9.1). Best-effort — never raises."""
+    if not rows:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as _f:
+            for _r in rows:
+                _f.write(json.dumps(_r, ensure_ascii=False) + "\n")
+    except Exception as e:  # observability must never break the run
+        log.warning(f"⚠️ persist-shadow write failed ({type(e).__name__}): {e}")
+
+
 # ─── MAIN TRADING FLOW ───────────────────────────────────────────────────────
 def main():
     # Dynamic MAX_OPEN may reassign the concurrency cap below (Profile 2 only).
@@ -4513,11 +4536,14 @@ def main():
 
     # ─── S2 · 最短持续期闸门 (Stage C, 默认关) ────────────────────────────────
     # 设计 §6.6: 同 pair/同方向须连续 MIN_SIGNAL_PERSIST_BARS 个决策周期出现方可开仓;
-    # 反手豁免(风控换向不受延迟); 漏跑一个周期则计数重置为 1. SHADOW=1 只记录不拦截
-    # (C3). MIN_SIGNAL_PERSIST_BARS>0 才生效, =0 时整体空操作 = 旧行为(可逆回滚).
+    # 反手豁免(风控换向不受延迟); 漏跑一个周期则计数重置为 1. MIN_SIGNAL_PERSIST_SHADOW=1
+    # 只记录不拦截(C3), =0 实际拦截. MIN_SIGNAL_PERSIST_BARS>0 才生效, =0 时整体空操作
+    # = 旧行为(可逆回滚). 影子明细与 enforce 解耦: 只要闸门开启就落盘
+    # logs/persist_shadow_{profile}.jsonl(§9.1), 实仓与影子可同时进行.
     if MIN_SIGNAL_PERSIST_BARS > 0:
         _step_s = int(round({"15m": 0.25, "1H": 1.0, "H4": 4.0}.get(TIMEFRAME, 0.25) * 3600))
         _cycle_ts = int(time.time() // _step_s) * _step_s
+        _shadow_ts = datetime.now(timezone.utc).isoformat()
         _persist_path = _signal_persist_path(LOGS_DIR, PROFILE_LABEL)
         _persist_state = advance_persistence(
             _load_signal_persist(_persist_path),
@@ -4528,24 +4554,43 @@ def main():
         _before_s2 = len(all_candidates)
         _kept_s2 = []
         _shadow_hits = 0
+        _shadow_rows = []
         for _c in all_candidates:
             _is_flip = bool(open_pos_by_oanda.get(_c[3], False))
             _cnt = int(_persist_state.get(f"{_c[2]}|{_c[4]}", {}).get("count", 0))
-            if persistence_gate_blocks(
+            # would_block: 强制启用(N 未达且非反手)是否会被拦; enforced: 本轮是否真的拦下.
+            _would_block = (not _is_flip) and _cnt < MIN_SIGNAL_PERSIST_BARS
+            _blocked = persistence_gate_blocks(
                 _cnt, MIN_SIGNAL_PERSIST_BARS, is_flip=_is_flip,
                 shadow=MIN_SIGNAL_PERSIST_SHADOW,
-            ):
+            )
+            # §9.1 影子明细: 每候选一行, 与 enforce 解耦 —— 拦截率 = enforced/rows,
+            # 误杀率/被拦事后胜率由 would_block 行 join 未来价格离线计算.
+            _shadow_rows.append(
+                {
+                    "ts": _shadow_ts,
+                    "cycle_ts": _cycle_ts,
+                    "env": _ENV_SUFFIX,
+                    "account_id": OANDA_ACCOUNT_ID,
+                    "pair": _c[2],
+                    "oanda": _c[3],
+                    "direction": _c[4],
+                    "final": round(float(_c[1]), 4),
+                    "count": _cnt,
+                    "min_bars": MIN_SIGNAL_PERSIST_BARS,
+                    "is_flip": _is_flip,
+                    "would_block": _would_block,
+                    "enforced": _blocked,
+                }
+            )
+            if _blocked:
                 _arb_reason[id(_c)] = "PERSIST_BARS_NOT_MET"
                 log.info(
                     f"⏳ S2 PERSIST: reject {_c[2]} {_c[4]} — age "
                     f"{_cnt}/{MIN_SIGNAL_PERSIST_BARS} bars"
                 )
                 continue
-            if (
-                not _is_flip
-                and MIN_SIGNAL_PERSIST_SHADOW
-                and _cnt < MIN_SIGNAL_PERSIST_BARS
-            ):
+            if _would_block and MIN_SIGNAL_PERSIST_SHADOW:
                 _shadow_hits += 1
                 log.info(
                     f"⏳ S2 PERSIST(shadow): would reject {_c[2]} {_c[4]} — age "
@@ -4554,6 +4599,7 @@ def main():
             _kept_s2.append(_c)
         all_candidates = _kept_s2
         _save_signal_persist(_persist_path, _persist_state)
+        _write_persist_shadow(_persist_shadow_path(LOGS_DIR, PROFILE_LABEL), _shadow_rows)
         log.info(
             f"⏳ S2 PERSIST: {len(all_candidates)}/{_before_s2} remain "
             f"(N={MIN_SIGNAL_PERSIST_BARS}, shadow={MIN_SIGNAL_PERSIST_SHADOW}, "
@@ -5261,6 +5307,8 @@ def main():
             {
                 "ts": _audit_ts,
                 "snapshot_run_id": _run_id,
+                "env": _ENV_SUFFIX,
+                "account_id": OANDA_ACCOUNT_ID,
                 "pair": _pair,
                 "oanda": _c[3],
                 "direction": _c[4],
@@ -5282,6 +5330,36 @@ def main():
                 "counts_toward_cap": bool(_arb_counts_cap.get(_cid)),
                 "quote_ts_ms": None,  # reserved: future snapshot alignment (设计 §8)
                 "order_result": _arb_order.get(_cid, "SKIP"),
+            }
+        )
+    # [Stage B · B4] Candidates dropped at the strength gate `continue` before
+    # `all_candidates`, so the loop above never sees them. Record them explicitly
+    # (REJECTED / STRENGTH_MISSING) so the audit is complete and §8/B4 is
+    # recomputable from the JSONL alone.
+    for _m in _strength_missing:
+        _audit_records.append(
+            {
+                "ts": _audit_ts,
+                "snapshot_run_id": _run_id,
+                "env": _ENV_SUFFIX,
+                "account_id": OANDA_ACCOUNT_ID,
+                "pair": _m["pair"],
+                "oanda": _m["oanda"],
+                "direction": None,
+                "final": None,
+                "rank": None,
+                "base_ccy": _m["base_ccy"],
+                "quote_ccy": _m["quote_ccy"],
+                "net_exposure_after": {},
+                "decision": "REJECTED",
+                "reject_reason": "STRENGTH_MISSING",
+                "sl_pips": None,
+                "spread": None,
+                "score_parts": None,
+                "was_flip": False,
+                "counts_toward_cap": False,
+                "quote_ts_ms": None,
+                "order_result": "SKIP",
             }
         )
     _write_entry_arbitration_audit(

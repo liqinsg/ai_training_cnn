@@ -1,3 +1,11 @@
+| | col1 |
+| ---- |
+
+ | col2 | col3 |
+| ---------------- | ---- | ---- |
+|                  |      |      |
+|                  |      |      |
+
 # Entry Arbitration — Development Summary (for Review)
 
 | Item               | Value                                                                                                                                   |
@@ -5,7 +13,7 @@
 | Version            | 1.0                                                                                                                                     |
 | Date               | 2026-12-29                                                                                                                              |
 | Bot entry point    | `fx_trade_bot_v685.py` (`VERSION = 685-2`)                                                                                          |
-| Authoritative spec | `docs/ENTRY_ARBITRATION_FINAL_DESIGN.md` (v1.4, ZH) + `..._EN.md`                                                                   |
+| Authoritative spec | `docs/entry_arbitration/ENTRY_ARBITRATION_FINAL_DESIGN.md` (v1.4, ZH) + `..._EN.md`                                                                   |
 | Status             | Stages A / B / C implemented; two review-identified safety boundaries fixed; **all new switches default to the legacy behaviour** |
 | Scope              | Single-run entry arbitration (candidate ranking, exposure arbitration, shortest-persistence gate) + flip safety                         |
 
@@ -49,7 +57,7 @@ S6  execute approved new entries
 | `tests/test_flip_atomic.py`                              | Adapted to the new pipeline → **18 passed**.                                                                                                                                                                                                                  |
 | `run.env`                                                | New switches; single `MAX_ENTRIES` axis.                                                                                                                                                                                                                           |
 | `clear_cd_and_run.sh`                                    | Removed the stale `--max-entries 10`.                                                                                                                                                                                                                              |
-| `docs/ENTRY_ARBITRATION_FINAL_DESIGN.md` / `..._EN.md` | v1.4 spec (superseded in one point — see §7).                                                                                                                                                                                                                      |
+| `docs/entry_arbitration/ENTRY_ARBITRATION_FINAL_DESIGN.md` / `..._EN.md` | v1.4 spec (superseded in one point — see §7).                                                                                                                                                                                                                      |
 
 ## 4. What each stage does
 
@@ -93,16 +101,16 @@ default** (what the bot does with no `run.env`) is not the same as the **effecti
 value now** (what the checked-in `run.env` sets). They differ for
 `MAX_PER_CURRENCY` and `CCY_DIR_GUARD`.
 
-| Key | Code default | Effective now (`run.env`) | Effect / reversibility |
-| --- | --- | --- | --- |
-| `MAX_ENTRIES` | **1** | 1 (unset → default) | Single-run NEW-entry quota. Priority: CLI `-m/--max-entries` > `run.env MAX_ENTRIES` > default 1. The profile `MAX_ENTRIES_THIS_RUN` axis is **not consulted** (see §7). **Never falls back to `MAX_OPEN`.** |
-| `MAX_OPEN` | 10 | 10 | Concurrent capacity (unchanged). |
-| `MAX_PER_CURRENCY` | **0 (off / unlimited)** | **3** | `0` = no per-currency cap; `>0` caps net units per currency. |
-| `CCY_DIR_GUARD` | **0 (off)** | **1** | `0` disables the directional currency guard; `>0` enables it. |
-| `ROUTER_FLIP_EXEMPT` | 0 | 0 | 1 = flips exempt from the single-run quota (old behaviour = 0). |
-| `ROUTER_CONFLICT_KEEP_BEST` | 0 | 0 | 1 = guard keeps the best of a same-quote group instead of clearing the group. |
-| `MIN_SIGNAL_PERSIST_BARS` | 0 | 0 | Gate off (legacy). `>0` enables the N-cycle persistence gate. |
-| `MIN_SIGNAL_PERSIST_SHADOW` | 1 | 1 | With N>0: record would-be rejections only, do not block. |
+| Key                           | Code default                  | Effective now (`run.env`) | Effect / reversibility                                                                                                                                                                                                            |
+| ----------------------------- | ----------------------------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MAX_ENTRIES`               | **1**                   | 1 (unset → default)        | Single-run NEW-entry quota. Priority: CLI `-m/--max-entries` > `run.env MAX_ENTRIES` > default 1. The profile `MAX_ENTRIES_THIS_RUN` axis is **not consulted** (see §7). **Never falls back to `MAX_OPEN`.** |
+| `MAX_OPEN`                  | 10                            | 10                          | Concurrent capacity (unchanged).                                                                                                                                                                                                  |
+| `MAX_PER_CURRENCY`          | **0 (off / unlimited)** | **3**                 | `0` = no per-currency cap; `>0` caps net units per currency.                                                                                                                                                                  |
+| `CCY_DIR_GUARD`             | **0 (off)**             | **1**                 | `0` disables the directional currency guard; `>0` enables it.                                                                                                                                                                 |
+| `ROUTER_FLIP_EXEMPT`        | 0                             | 0                           | 1 = flips exempt from the single-run quota (old behaviour = 0).                                                                                                                                                                   |
+| `ROUTER_CONFLICT_KEEP_BEST` | 0                             | 0                           | 1 = guard keeps the best of a same-quote group instead of clearing the group.                                                                                                                                                     |
+| `MIN_SIGNAL_PERSIST_BARS`   | 0                             | 0                           | Gate off (legacy). `>0` enables the N-cycle persistence gate.                                                                                                                                                                   |
+| `MIN_SIGNAL_PERSIST_SHADOW` | 1                             | 1                           | With N>0: record would-be rejections only, do not block.                                                                                                                                                                          |
 
 **Config priority invariant:** `CLI > run.env > config profile > code default`.
 

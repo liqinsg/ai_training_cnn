@@ -1,4 +1,4 @@
-"""Stage A · A1/A2 — candidate ordering (docs/ENTRY_ARBITRATION_FINAL_DESIGN.md §6.1).
+"""Stage A · A1/A2 — candidate ordering (docs/entry_arbitration/ENTRY_ARBITRATION_FINAL_DESIGN.md §6.1).
 
 ``rank_candidates`` sorts ``all_candidates`` by ``c[0] == -FINAL`` ascending,
 which is ``FINAL`` descending.  Python's ``sorted`` is stable, so equal scores

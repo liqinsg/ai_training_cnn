@@ -1,5 +1,5 @@
 """Stage A — single-run entry-arbitration acceptance cases
-(docs/ENTRY_ARBITRATION_FINAL_DESIGN.md §10).
+(docs/entry_arbitration/ENTRY_ARBITRATION_FINAL_DESIGN.md §10).
 
 Deterministic cases the Stage A code must satisfy:
 

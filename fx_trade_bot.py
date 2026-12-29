@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# ⚠️ DEPRECATED — 历史遗留入口，不在运行路径上，请勿用于交易。
+#   实盘/演示唯一入口是 fx_trade_bot_v685.py（clear_cd_and_run.sh / launch_dual_bot.sh /
+#   launch_fcv2_demo.sh 均调用 v685）。入场仲裁、统一名额 _resolve_max_entries() 等新逻辑
+#   只落在 v685；本文件第 1020 行仍读取已在 run.env 中删除的 LIVE_LOT_SIZE / DEMO_LOT_SIZE，
+#   误用会导致手数静默回落默认值。保留仅供历史对照，修改交易逻辑请改 v685。
 # fx_trade_bot_v685
 # ──────────────────────────────────────────────────────
 # FX Trade Bot v6.8.5 — 配置统一入口
