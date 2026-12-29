@@ -4859,6 +4859,7 @@ def main():
                 entries_this_run += 1
 
         def _book_after_success():
+            nonlocal open_pos_count
             # A reverse keeps the pair held (one-out/one-in) — only its side
             # changes, so capacity is unchanged. A new entry adds one slot.
             open_pos_by_oanda[oanda] = True
@@ -4892,6 +4893,7 @@ def main():
             executed_in_this_run.add(oanda)
             return "DRY_RUN"
 
+        entry_state = "submitting"  # [POST-FILL] → "filled" 仅当 OANDA 已确认成交
         try:
             resp = open_oanda_order(
                 api,
@@ -4917,6 +4919,13 @@ def main():
             tid = resp.get("trade_id", "") or "?"
 
             if status == "OK":
+                # [POST-FILL] 成交已确认 → 先把内存持仓/计数落好，
+                # 后续日志/持久化即使抛错也不会与实盘持仓失步。
+                entry_state = "filled"
+                _count_success()
+                _book_after_success()
+                executed_in_this_run.add(oanda)
+
                 log.info(
                     f"✅ EXECUTED {pair} {direction} | SL={sl_price} | TP={tp_price} | TradeID={tid}"
                 )
@@ -4947,9 +4956,6 @@ def main():
                     f"└─ {_r}"
                 )
                 set_cooldown(pair, oanda)
-                _count_success()
-                _book_after_success()
-                executed_in_this_run.add(oanda)
                 return "OK"
             elif status == "DRY_RUN":
                 log.info(f"✅ OPEN {pair} {direction} lots={size_units} → {_r}")
@@ -4996,6 +5002,19 @@ def main():
                     )
                 return "FAILED"
         except Exception as e:
+            if entry_state == "filled":
+                # 订单已确认成交：仓位是真实存在的，仅后续处理失败。
+                # 不做 flip 恢复（会对刚建立的反手仓误“还原”），审计判为已批准。
+                log.error(
+                    f"❌ [POST-FILL] {pair} {direction} — order CONFIRMED but "
+                    f"post-processing failed: {type(e).__name__}: {e}"
+                )
+                trade_lines[pair] = (
+                    f"⚠️ [POST-FILL PROCESSING ERROR] {pair} {direction} "
+                    f"Score={final_score:.1f} — 订单已成交(仓位在)，后续处理失败: "
+                    f"{type(e).__name__}: {e}"
+                )
+                return "OK"
             log.error(f"❌ ORDER FAILED {pair}: {type(e).__name__}: {e}")
             trade_lines[pair] = (
                 f"❌ [EXCEPTION] {pair} {direction} Score={final_score:.1f} — {type(e).__name__}: {e}"
