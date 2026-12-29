@@ -81,7 +81,7 @@ DRY_RUN=false
 新增 crontab 行（第 10 行）：
 
 ```
-*/15 * * * 1-5 cd $HOME/projects/ai_training_cnn && FX_BOT_MODEL_STEM=models_fcv2/trade_model_xgb OPT_USE_FEATURE_CONTRACT_V2=1 OPT_USE_PROB_SIZING=1 /usr/local/bin/jitter-run.sh -m 3 -- /home/ubuntu/miniconda3/envs/ai-sprint/bin/python fx_trade_bot_v685.py --live -p 3 --lots 20 >> logs/bot_fcv2_p3_livelog10 2>&1
+*/15 * * * 1-5 cd $HOME/projects/ai_training_cnn && FX_BOT_MODEL_STEM=models_fcv2/trade_model_xgb OPT_USE_FEATURE_CONTRACT_V2=1 OPT_USE_PROB_SIZING=1 /usr/local/bin/jitter-run.sh -m 3 -- /home/ubuntu/miniconda3/envs/ai-sprint/bin/python fx_trade_bot_v685.py --live -p 3 --lots 20 >> logs/bot_fcv2_p3_live.log 2>&1
 ```
 
 - 动机：此前**只有 LIVE -002 挂了 cron**，-003 从不主动开仓（仅有 2 笔遗留无主仓）。

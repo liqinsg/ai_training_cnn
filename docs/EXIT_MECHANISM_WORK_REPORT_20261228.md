@@ -19,7 +19,7 @@ Owner 的预期是：机器人**只在满仓、需要为待进场候选腾位时
 
 ### 2.1 平仓清单（profile3 LIVE，账户 `001-003-21515688-003`）
 
-bot 日志 `logs/bot_fcv2_p3_livelog10`（L133132–L133171）逐笔记录，全部 `reason=TIME_EXPIRY`：
+bot 日志 `logs/bot_fcv2_p3_live.log`（L133132–L133171）逐笔记录，全部 `reason=TIME_EXPIRY`：
 
 | 时间(SGT) | 合约 | trade_id | held bars | profit | 关单价 |
 |---|---|---|---|---|---|
@@ -59,7 +59,7 @@ bot 日志 `logs/bot_fcv2_p3_livelog10`（L133132–L133171）逐笔记录，全
 
 ### 2.5 非首次
 
-`logs/bot_fcv2_p3_livelog10` 中早在此前即有同类批量 TIME_EXIT（12-16 / 12-21 / 12-22），证明这是**长期既有行为**，非本次改动引入。
+`logs/bot_fcv2_p3_live.log` 中早在此前即有同类批量 TIME_EXIT（12-16 / 12-21 / 12-22），证明这是**长期既有行为**，非本次改动引入。
 
 ## 3. 根因
 

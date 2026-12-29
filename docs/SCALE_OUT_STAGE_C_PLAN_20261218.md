@@ -66,8 +66,8 @@ SCALE_OUT_ENABLED=1
 **取日志**（按 profile 的 DEMO / LIVE 日志分别 grep）
 ```bash
 grep '🪜 SCALE-OUT' logs/bot_fcv2_p2.log      # p2 DEMO
-grep '🪜 SCALE-OUT' logs/bot_fcv2_p2_livelog10  # p2 LIVE
-# 其余：bot_fcv2_p1.log / bot_fcv2_p3.log / bot_fcv2_p3_livelog10 / bot_fcv2_p4.log
+grep '🪜 SCALE-OUT' logs/bot_fcv2_p2_live.log  # p2 LIVE
+# 其余：bot_fcv2_p1.log / bot_fcv2_p3.log / bot_fcv2_p3_live.log / bot_fcv2_p4.log
 ```
 
 | # | 判据 | 核对方法 |

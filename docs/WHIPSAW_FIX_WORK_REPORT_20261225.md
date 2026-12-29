@@ -32,7 +32,7 @@
 - 平仓后：`REMOVE_COOLDOWN=True`（全局关闭冷却），且 **TIME_EXPIRY 从设计上就不写任何冷却**。因此本轮内该 pair 立即可重新评分、重新开仓。
 - 结果：释放持仓槽位的动作，只是把浮亏变成了实亏，又在几乎相同的价位上把同一方向重建了一遍——即用户看到的「低卖高买」。
 
-**关键证据（LIVE，`logs/bot_fcv2_p3_livelog10`，单轮内）：**
+**关键证据（LIVE，`logs/bot_fcv2_p3_live.log`，单轮内）：**
 
 ```
 2068  2026-12-16 17:31:04  📤 CLOSE EUR_JPY → TIME_EXPIRY | held 2170.0 bars >= max_hold=384

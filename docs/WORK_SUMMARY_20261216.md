@@ -28,7 +28,7 @@
 
 ### 1.2 `MAX_OPEN=10` 生效验证（实证）
 
-- 日志 `logs/bot_fcv2_p2_livelog10`：
+- 日志 `logs/bot_fcv2_p2_live.log`：
   - 14:30 / 14:45 仍为 `MAX_OPEN=6`；
   - **15:00 起**变为 `📐 MAX_OPEN: 10 (source: run.env [MAX_OPEN])`。
 
@@ -53,7 +53,7 @@
 - **新增 crontab 行（第 10 行）**：
 
 ```
-*/15 * * * 1-5 cd $HOME/projects/ai_training_cnn && FX_BOT_MODEL_STEM=models_fcv2/trade_model_xgb OPT_USE_FEATURE_CONTRACT_V2=1 OPT_USE_PROB_SIZING=1 /usr/local/bin/jitter-run.sh -m 3 -- /home/ubuntu/miniconda3/envs/ai-sprint/bin/python fx_trade_bot_v685.py --live -p 3 --lots 20 >> logs/bot_fcv2_p3_livelog10 2>&1
+*/15 * * * 1-5 cd $HOME/projects/ai_training_cnn && FX_BOT_MODEL_STEM=models_fcv2/trade_model_xgb OPT_USE_FEATURE_CONTRACT_V2=1 OPT_USE_PROB_SIZING=1 /usr/local/bin/jitter-run.sh -m 3 -- /home/ubuntu/miniconda3/envs/ai-sprint/bin/python fx_trade_bot_v685.py --live -p 3 --lots 20 >> logs/bot_fcv2_p3_live.log 2>&1
 ```
 
 - 说明：复刻既有 live `-p 2` 格式，`--lots 20` 与 `run.env` `LIVE_LOT_SIZE=20` 一致；未做额外处理，让机器人自然接管。
@@ -88,7 +88,7 @@
 | `fx_trade_bot_v685.py` | `MAX_OPEN` 接入参数覆盖链（CLI > run.env > profile > 默认）+ 来源日志 |
 | `run.env` | 头部键清单补 `MAX_OPEN`；新增 `3b)` 注释块；`MAX_OPEN=10`；`MAX_HOLD_BARS=384`、4×`ROTATION_*` |
 | `fx_trade_bot_utils_v1.py` | （C1 支撑）`has_open_trade_with_tags` 返回体新增 `open_time` |
-| 系统 crontab | 新增第 10 行：`--live -p 3`（账户 -003），日志 `logs/bot_fcv2_p3_livelog10` |
+| 系统 crontab | 新增第 10 行：`--live -p 3`（账户 -003），日志 `logs/bot_fcv2_p3_live.log` |
 | `DeepLogTrace/docs/` | 新增 `audit_design_iteration_plan_20261216.md` |
 
 ---
@@ -104,7 +104,7 @@
 
 ## 5. 后续观察点 / 待办
 
-- **观察 -003**：`logs/bot_fcv2_p3_livelog10` 应出现 `🔑 Account: Profile内置 → 001-003-21515688-003 [LIVE]`、`📐 MAX_OPEN: 10 (source: run.env [MAX_OPEN])`、`⏰ MAX_HOLD_BARS: 384`；确认遗留 2 笔仓被纳入管理。
+- **观察 -003**：`logs/bot_fcv2_p3_live.log` 应出现 `🔑 Account: Profile内置 → 001-003-21515688-003 [LIVE]`、`📐 MAX_OPEN: 10 (source: run.env [MAX_OPEN])`、`⏰ MAX_HOLD_BARS: 384`；确认遗留 2 笔仓被纳入管理。
 - **观察 MAX_OPEN 6→10**：槽位占用、C1 实际换仓次数与被换出仓盈亏。
 - **注意**：-003 为**真实资金**账户，接入后即实盘开/平仓；如需先观察可回滚备份 crontab。
 - **DeepLogTrace**：待 Owner 就 DB1–DB5 决策后再启动 I0。

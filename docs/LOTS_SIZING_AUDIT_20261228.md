@@ -66,8 +66,8 @@
 **F1 — 命名误导。** `LOT_SIZE` 语义是 OANDA `units`。LIVE base=20 units, 被日志/文档称作 "lot" 极易被误读为「20 手=200 万单位」。建议文档/日志层面统一为 `units`(不改算法)。
 
 **F2 — 手数被强量化, 常态偏小。** `size_scale ∈ [F_LO=0.25, 1.0]` 且向下吸附到 `rungs=[20,10,5,3]`。实证:
-- 日志 [bot_fcv2_p3_livelog10 L144-195](file:///home/ubuntu/projects/ai_training_cnn/logs/bot_fcv2_p3_livelog10) 显示 `size_scale` 常见 0.25~0.64 → 归一化后 units 多为 **5**。
-- 持仓快照 [L373-375](file:///home/ubuntu/projects/ai_training_cnn/logs/bot_fcv2_p3_livelog10) 实见 `units = -20 / -10 / -5 / -2`。
+- 日志 [bot_fcv2_p3_live.log L144-195](file:///home/ubuntu/projects/ai_training_cnn/logs/bot_fcv2_p3_live.log) 显示 `size_scale` 常见 0.25~0.64 → 归一化后 units 多为 **5**。
+- 持仓快照 [L373-375](file:///home/ubuntu/projects/ai_training_cnn/logs/bot_fcv2_p3_live.log) 实见 `units = -20 / -10 / -5 / -2`。
 
 **F3 — 有效下限其实是 3。** below-min 门(步 7)用 `0.125×base = 3` 闸门, 先于归一化/兜底; 故 1~2 units 实际**永不下单**。`MIN_LOT=1` 仅是链路末端守卫(常规路径 no-op)。
 
@@ -107,7 +107,7 @@
 **F10 — 相关性敞口无约束 (关键缺口)。** 唯一的冲突检测 [L4210-4242](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L4210-L4242) 只做**本轮候选之间**的「同 quote 反向」; 
 - **不正查已持仓**(持仓已在更早被排除出 `all_candidates`);
 - **不做币种桶**(如「JPY 桶」并发上限)。
-实证 [12-28 TIME_EXIT 批次](file:///home/ubuntu/projects/ai_training_cnn/logs/bot_fcv2_p3_livelog10): 7 仓中 **4 个 JPY 交叉**(AUD_JPY/EUR_JPY/GBP_JPY/USD_JPY)。JPY 一旦整体反转, 4 仓**同向同亏**。这正是 2.3 所说「巨亏」的结构性来源。
+实证 [12-28 TIME_EXIT 批次](file:///home/ubuntu/projects/ai_training_cnn/logs/bot_fcv2_p3_live.log): 7 仓中 **4 个 JPY 交叉**(AUD_JPY/EUR_JPY/GBP_JPY/USD_JPY)。JPY 一旦整体反转, 4 仓**同向同亏**。这正是 2.3 所说「巨亏」的结构性来源。
 
 **F11 — ROTATION 深亏豁免是对称保护, 但会「保位」。** 深亏仓不换 → 与当前方向偏差大的仓反而**长期占位**(F10 的相关性敞口因此更顽固)。需权衡。
 
@@ -201,7 +201,7 @@ Live acct `fcv2` (profile2) 2026-12-28 实际出现「同币种反向对冲」�
 - 链路与参数: [fx_trade_bot_v685.py](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L3920-L4164)(sizing 主链), [L1611-1632](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L1611-L1632)(base/MIN_LOT), [L4210-L4317](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L4210-L4317)(冲突/ROTATION)。
 - 参数文件: [run.env](file:///home/ubuntu/projects/ai_training_cnn/run.env)(L25/49/54/65/75-78/146-152), [config_profile.json](file:///home/ubuntu/projects/ai_training_cnn/config_profile.json#L54-L89)(risk_trade+prob_zone)。
 - 工具模块: [prob_zone_sizing.py](file:///home/ubuntu/projects/ai_training_cnn/utils/prob_zone_sizing.py), [risk_parity_sizing.py](file:///home/ubuntu/projects/ai_training_cnn/utils/risk_parity_sizing.py), [wide_range_sizing.py](file:///home/ubuntu/projects/ai_training_cnn/utils/wide_range_sizing.py)。
-- 实证: [bot_fcv2_p3_livelog10](file:///home/ubuntu/projects/ai_training_cnn/logs/bot_fcv2_p3_livelog10)(L144-195 手数, L373-375 持仓, 12-28 TIME_EXIT 批次), [sizing_shadow_20261207.jsonl](file:///home/ubuntu/projects/ai_training_cnn/logs/sizing_shadow_20261207.jsonl)(rp_mult<1), [sizing_shadow_20261228.jsonl](file:///home/ubuntu/projects/ai_training_cnn/logs/sizing_shadow_20261228.jsonl)(rp_mult=1)。
+- 实证: [bot_fcv2_p3_live.log](file:///home/ubuntu/projects/ai_training_cnn/logs/bot_fcv2_p3_live.log)(L144-195 手数, L373-375 持仓, 12-28 TIME_EXIT 批次), [sizing_shadow_20261207.jsonl](file:///home/ubuntu/projects/ai_training_cnn/logs/sizing_shadow_20261207.jsonl)(rp_mult<1), [sizing_shadow_20261228.jsonl](file:///home/ubuntu/projects/ai_training_cnn/logs/sizing_shadow_20261228.jsonl)(rp_mult=1)。
 
 ---
 
