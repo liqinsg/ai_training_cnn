@@ -1,33 +1,33 @@
-> **English translation of `ENTRY_ARBITRATION_FINAL_DESIGN.md` v1.1 — provided for external review (Claude). In case of any discrepancy, the Chinese source is authoritative.**
+> **English mirror of `ENTRY_ARBITRATION_FINAL_DESIGN.md` v1.3 (FINAL) — provided for external review (Claude). In case of any discrepancy, the Chinese source is authoritative.**
 
 # Single-Run Entry Arbitration (Entry Arbitration) Final Design and Development Document
 
 | Item | Content |
 |---|---|
-| Version | v1.2 (external review incorporated; items marked **[confirm]** change an earlier ruling or design and need the Owner's approval) |
+| Version | v1.3 (**finalized**; the 5 review items introduced in v1.2 are all incorporated and confirmed) |
 | Date | 2026-12-29 |
-| Status | **DRAFT — pending Owner confirmation of the [confirm] items and Section 12.2; do not begin coding before finalization** |
+| Status | **FINAL — finalized, may proceed to development (Stage A → B → C)** |
 | Applies to entry point | `fx_trade_bot_v685.py` (the only live entry point); `config_profile.json`; `run.env`; `utils/` |
-| Related documents | `Multi_pair_portfolio_router_v0.md`, `Multi_Pair_Portfolio_Router_Implementation_Spec.md`, `review_multi_pair_entry_selection.md`, `candidate-ranking-fix.patch` |
+| Related documents | `Multi_pair_portfolio_router_v0.md`, `Multi_Pair_Portfolio_Router_Implementation_Spec.md`, `review_multi_pair_entry_selection.md`, `utils/candidate_ranking.py` (ranking patch landed) |
 
-> Principle: **documentation first, minimal scope, reversible behavior, auditable**. Any newly added logic must have a corresponding env switch (default off or equal to the old behavior), with one-click rollback.
+> Principle: **documentation first, minimal scope, reversible behavior, auditable**. Any **newly added logic** must have a corresponding env switch (default off or equal to the old behavior), with one-click rollback; **bug fixes** (such as ranking, hard quota truncation) carry no switch — roll back via `revert`, or equivalently disable by setting `MAX_ENTRIES` large.
 
 ---
 
-## 0. Changes from v1.1
+## 0. Changes from v1.1 (introduced in v1.2, all confirmed in v1.3)
 
-1. **[confirm]** A flip still skips the new-entry quota, but must now pass the direction guard (6.4).
-2. **[confirm]** The persistence gate runs before exposure arbitration, rotation and truncation (5).
-3. **[confirm]** No new same-quote resolver; the direction guard covers it. Guard and bucket run in one pass (6.2).
-4. **[confirm]** `ROUTER_ENFORCE_CAP` removed; `ROUTER_FLIP_EXEMPT` added. Entry caps fail closed (7).
-5. **[confirm]** A missed decision cycle resets the persistence count (6.6).
-6. Corrections: D1, truncation formula, test B2, live profiles, audit fields, B4 placement.
+1. A flip still skips the new-entry quota, but must now pass the direction guard (6.4).
+2. The persistence gate runs before exposure arbitration, rotation and truncation (Section 5, S2).
+3. No new same-quote resolver; the direction guard covers it. Guard and bucket run in one pass (6.2).
+4. `ROUTER_ENFORCE_CAP` removed; `ROUTER_FLIP_EXEMPT` added. Entry-cap defaults are handled conservatively (Section 7).
+5. A missed decision cycle resets the persistence count (6.6).
+6. Corrections: D1, truncation formula, test case B2, live profile, audit fields, B4 placement.
 
 ---
 
 ## 1. Background and Problem Definition
 
-The current entry decision logic in `fx_trade_bot_v685.py` scans multiple pairs, computes `FINAL`, and places orders in list order, but **lacks a unified, bounded, auditable final arbitration layer**. It does not sort by `FINAL` until `candidate-ranking-fix.patch` is applied (the repo holds the patch file under `docs/`, not the change). Line numbers below are pre-patch.
+The current entry decision logic in `fx_trade_bot_v685.py` scans multiple pairs, computes `FINAL`, and places orders in list order, but **lacks a unified, bounded, auditable final arbitration layer**. The ranking patch has landed as `utils/candidate_ranking.py` (already imported by v685); the table below is the **pre-patch** defect inventory and line-number baseline, explaining the motivation for the change.
 
 | No. | Defect | Location | Consequence |
 |---|---|---|---|
@@ -189,7 +189,7 @@ A single pass matters: with two separate passes, a candidate rejected by the sec
 **Target semantics (decided, with three implementation constraints)**
 1. **The quota gate applies only to OPEN (with `ROUTER_FLIP_EXEMPT=1`).** A flip is never SKIPped by `max_entries`. It keeps the `MAX_OPEN` gate and the "confirm the reverse can execute, then close" protection.
 
-   **Guard check for flips**: evaluate against positions with that pair's old direction removed. If it passes, record the new direction before evaluating later candidates. If it fails, do not close (see 12.2, item 5).
+   **Guard check for flips**: evaluate against positions with that pair's old direction removed. If it passes, record the new direction before evaluating later candidates. If it fails, **by default keep the original position, neither close nor flip** (see 12.2, item 5).
 2. **Separate counting**: add `flip_count_this_run` (**pure audit, does not participate in any cap**); change [`:4761`](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L4761)/[`:4778`](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L4778) to increment it; [`:4700`](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L4700) keeps incrementing `entries_this_run`. The cap check only looks at `entries_this_run >= cap`; a flip is **never blocked by the cap**.
 3. **Same-run ordering + churn warning**: process **FLIP before OPEN** within a run (risk-control actions are not crowded out by new-position selection); multiple FLIPs within a run have **no hard cap** (`FLIP_LOCK_HOURS=2` already throttles across runs), but the log prints a `flip_count` **count warning** to help detect churn during choppy periods.
 - Audit fields `was_flip` / `counts_toward_cap` are persisted (see Section 8), for post-hoc verification of whether the exemption is abused.
@@ -203,7 +203,7 @@ A single pass matters: with two separate passes, a candidate rejected by the sec
 - **Failure visibility (mandatory)**: if the top-ranked order fails, it must record `reason = ORDER_FAILED`, leave this run's quota **empty**, and emit a **Telegram / log warning** — it must not silently consume a round's quota with no action.
 - Fill-in rule (explicit): by default, truncated candidates are **not allowed** to fill in after a higher-scoring candidate's order fails (**winner-take-all**, avoiding "silent degradation"). If fill-in is enabled in the future, add a separate `ALLOW_FILL_IN=False` (**default off**), **not mixed into the cap logic**.
 
-### 6.6 Minimum Persistence Gate (S6, default off)
+### 6.6 Minimum Persistence Gate (S2, default off)
 - Add env `MIN_SIGNAL_PERSIST_BARS` (integer, default `0`=off).
 - Semantics: the same pair and direction must appear in **N consecutive decision cycles** before a position can be opened. Count at most once per cycle. A missed or skipped cycle resets the count to 1; a restart between consecutive cycles does not. State file: `logs/signal_persist_{profile}_{env}.json`, excluded from log rotation.
 - Distinction from existing mechanisms (three boundaries, mutually non-substitutable): this gate is the **pre-entry "signal age"**; `ROTATION_MIN_HOLD_BARS=8` is **eviction-side holding protection**; `set_cooldown`/post-exit lock is **post-hoc** cooldown.
@@ -369,14 +369,19 @@ The repository has **pre-existing failing tests** (not introduced by this change
 | R4 | Configuration mechanism (demo/live share the same profile) | **agree to all changes** | Section 7; the priority chain excludes the deleted run.env level |
 | R5 | `HIGH_CORRELATION` | **Deferred, not this iteration** | three synchronized convergence points in the spec (enumeration / tests / shadow-log contract) |
 | R6 | SL/TP space, R:R, spread in ranking | **non-goal, deferred to the next iteration** | 2.2; first add `sl_pips` / `spread` persistence |
+| R7 | Is a flip subject to the direction guard | **Yes** (a flip reverses signed exposure) | 6.4; remove the old direction before evaluating |
+| R8 | Persistence gate position | **moved to S2** (before arbitration/rotation/truncation); count every candidate first, then filter | Section 5 |
+| R9 | Same-quote conflict handling | **no separate resolver**; the direction guard covers it; guard + bucket run in one pass | 6.2 |
+| R10 | Quota switch | **delete `ROUTER_ENFORCE_CAP`, add `ROUTER_FLIP_EXEMPT`** (default 0 = old behavior) | Section 7 |
+| R11 | Persistence count reset | **a missed decision cycle resets to 1** | 6.6 |
 
-### 12.2 Still Pending
-1. **`USE_TOP_PAIRS_ONLY` double-counting**: `gap` enters the pre-screen, the consensus vote and the `S` term. Option A: down-weight `S`. Option B: remove pre-screening after measuring full-pool cost. **Review recommendation: change neither yet.** The claim that `S` barely discriminates is untested (at a minimum gap of 0.93, `S` still ranges from about 27 to 100), and cutting `W_S` shifts `FINAL` against the conviction thresholds and `ROTATION_DELTA`. Log `score_parts` first.
-2. **`ROUTER_ORDER_LEGACY` legacy-order A/B switch**: whether to add one (for comparing new vs. old order). Low priority.
-3. **`_rank_limit` log field**: whether to keep it (as audit, no longer as the sole constraint).
-4. **Whether to clean up `fx_trade_bot.py` (legacy)**: recommend changing only v685, and repointing the `Dockerfile` CMD.
-5. **Flip rejected by the guard**: keep the old position (proposed), or close it without reversing?
-6. **Daily entry limit for live**: needed, given the cap is per run?
+### 12.2 Still Pending (all have defaults; does not block development)
+1. **`USE_TOP_PAIRS_ONLY` double-counting**: `gap` enters the pre-screen, the consensus vote and the `S` term. **Decision: change neither this iteration; first record `score_parts`, then evaluate.** Rationale: whether `S` is "almost non-discriminating" is unverified (at a minimum gap of 0.93, `S` still ranges from about 27 to 100); and cutting `W_S` shifts `FINAL` against the conviction thresholds and `ROTATION_DELTA` as a whole. Once the data is in, choose between Option A (down-weight `W_S`) and Option B (remove pre-screening).
+2. **`ROUTER_ORDER_LEGACY` legacy-order A/B switch**: **not added by default** (for comparison, low priority).
+3. **`_rank_limit` log field**: **kept by default** as audit (no longer the sole constraint).
+4. **Cleaning up `fx_trade_bot.py` (legacy)**: **change only v685**; recommend also repointing the `Dockerfile` CMD to v685 (separate case).
+5. **When a flip is rejected by the guard**: by default **keep the original position, neither close nor flip** (6.4); if "close without reversing" is wanted later, add a separate switch.
+6. **Daily live entry limit**: since the cap is per run (live=1 can fill up to 10 positions in about 2.5h), **listed for observation**, evaluated via `score_parts`/shadow logs first; **no hard cap added this iteration**.
 
 ### 12.3 Observation Items (no code change, recorded in the shadow log)
 - **FINAL cross-pair comparability**: the premise for the descending `c[0]=-FINAL` ranking to hold is that `FINAL` is comparable across pairs; if the weight methodology drifts under different regimes, the ranking is still usable but its explanatory power decreases — just record it in the shadow log for observation; this iteration does not change code.
@@ -394,8 +399,8 @@ The repository has **pre-existing failing tests** (not introduced by this change
 | 4 | Entries/run | live=1, demo=3 (per run) | Agreed |
 | 5 | Where | Environment axis (`MAX_ENTRIES_LIVE/DEMO` + `--live`), not profile/CLI | Agreed |
 | 6 | Min persist | Add `MIN_SIGNAL_PERSIST_BARS` (default off, prior N=2) | Agreed |
-| 7 | Flip quota | Does not consume new-entry quota; still subject to the direction guard | Guard part: confirm |
-| 8 | Conflict | Keep best compatible, via the direction guard | Method: confirm |
+| 7 | Flip quota | Does not consume new-entry quota; still subject to the direction guard | Agreed |
+| 8 | Conflict | Keep best compatible, via the direction guard | Agreed |
 | 9 | Correlation (`HIGH_CORRELATION`) | Deferred, out of scope | Agreed |
 | 10 | Cost/RR in ranking | Non-goal, deferred to the next iteration | Agreed |
 | 11 | `USE_TOP_PAIRS_ONLY` Double-count | Option A (keep pre-screening + downweight S in FINAL) / B | Pending |

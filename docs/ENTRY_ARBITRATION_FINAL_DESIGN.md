@@ -2,30 +2,30 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v1.2（已纳入外部审核意见；标 **[待确认]** 者改变了原裁定或原设计，需 Owner 批准） |
+| 版本 | v1.3（**定稿**；v1.2 引入的 5 条审核意见已全部并入并确认） |
 | 日期 | 2026-12-29 |
-| 状态 | **DRAFT — 待 Owner 确认 [待确认] 项及第 12.2 节；未定稿前不进入编码** |
+| 状态 | **FINAL — 已定稿，可进入开发（Stage A → B → C）** |
 | 适用入口 | `fx_trade_bot_v685.py`（唯一实盘入口）；`config_profile.json`；`run.env`；`utils/` |
-| 关联文档 | `Multi_pair_portfolio_router_v0.md`、`Multi_Pair_Portfolio_Router_Implementation_Spec.md`、`review_multi_pair_entry_selection.md`、`candidate-ranking-fix.patch` |
+| 关联文档 | `Multi_pair_portfolio_router_v0.md`、`Multi_Pair_Portfolio_Router_Implementation_Spec.md`、`review_multi_pair_entry_selection.md`、`utils/candidate_ranking.py`（排序补丁已落库） |
 
-> 原则：**文档先行、范围最小、行为可逆、可审计**。凡新增逻辑必须有对应 env 开关（默认关或等于旧行为），一键回滚。
+> 原则：**文档先行、范围最小、行为可逆、可审计**。凡**新增逻辑**必须有对应 env 开关（默认关或等于旧行为），一键回滚；**缺陷修复**（如排序、名额强制截断）不留开关，回滚即 `revert`，或通过把 `MAX_ENTRIES` 设大等效关闭。
 
 ---
 
-## 0. 相对 v1.1 的变更
+## 0. 相对 v1.1 的变更（v1.2 引入，v1.3 已全部确认）
 
-1. **[待确认]** 反手仍不占新开名额，但须通过方向守卫（6.4）。
-2. **[待确认]** 持续期闸门移到敞口仲裁、轮换、截断之前（第 5 节）。
-3. **[待确认]** 不新增同 quote 消解器，由方向守卫覆盖；守卫与币种桶合并为单次遍历（6.2）。
-4. **[待确认]** 删除 `ROUTER_ENFORCE_CAP`，新增 `ROUTER_FLIP_EXEMPT`；名额缺省值按保守方向处理（第 7 节）。
-5. **[待确认]** 漏跑一个决策周期即重置持续期计数（6.6）。
+1. 反手仍不占新开名额，但**须通过方向守卫**（6.4）。
+2. **持续期闸门移到敞口仲裁、轮换、截断之前**（第 5 节 S2）。
+3. **不新增同 quote 消解器**，由方向守卫覆盖；守卫与币种桶**合并为单次遍历**（6.2）。
+4. **删除 `ROUTER_ENFORCE_CAP`，新增 `ROUTER_FLIP_EXEMPT`**；名额缺省值按保守方向处理（第 7 节）。
+5. **漏跑一个决策周期即重置持续期计数**（6.6）。
 6. 勘误：D1、截断公式、用例 B2、实盘 profile、审计字段、B4 归属。
 
 ---
 
 ## 1. 背景与问题定义
 
-当前 `fx_trade_bot_v685.py` 会扫描多对、算分（`FINAL`）并按列表顺序下单，但**缺少一个统一、有界、可审计的最终仲裁层**。在应用 `candidate-ranking-fix.patch` 之前，它并不按 `FINAL` 排序（仓库 `docs/` 下只有补丁文件，代码尚未改动）。下文行号均为打补丁前。
+当前 `fx_trade_bot_v685.py` 会扫描多对、算分（`FINAL`）并按列表顺序下单，但**缺少一个统一、有界、可审计的最终仲裁层**。排序补丁已落库为 `utils/candidate_ranking.py`（v685 已 import 使用）；下表为**打补丁前**的缺陷盘点和行号口径，用于说明改动动机。
 
 | 编号 | 缺陷 | 位置 | 后果 |
 |---|---|---|---|
@@ -186,7 +186,7 @@ approved ──► exec loop（Top-K 硬约束，flip 不占新名额）──�
 **目标语义（已拍板，附三条实现约束）**
 1. **名额闸门只对 OPEN 生效（`ROUTER_FLIP_EXEMPT=1` 时）**：反手永不因 `max_entries` 被 SKIP；保留 `MAX_OPEN` 闸门及"先确认反向单可执行、再平仓"保护。
 
-   **反手的守卫检查**：先从持仓敞口中移除该 pair 的旧方向再判定。通过则记入新方向后再评估后续候选；不通过则不平仓（见 12.2 第 5 项）。
+   **反手的守卫检查**：先从持仓敞口中移除该 pair 的旧方向再判定。通过则记入新方向后再评估后续候选；不通过则**默认保留原仓、不平不反**（见 12.2 第 5 项）。
 2. **计数分离**：新增 `flip_count_this_run`（**纯审计，不参与任何 cap**）；[`:4761`](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L4761)/[`:4778`](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L4778) 改自增它；[`:4700`](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L4700) 保持自增 `entries_this_run`。cap 判定只看 `entries_this_run >= cap`；反手**永不因 cap 被拦**。
 3. **同轮顺序 + churn 告警**：同轮处理**先 FLIP 后 OPEN**（风控动作不被择新仓挤占）；同轮多笔 FLIP **不设硬上限**（`FLIP_LOCK_HOURS=2` 已跨轮节流），但日志打印 `flip_count` **计数告警**，便于发现震荡期 churn。
 - 审计字段 `was_flip` / `counts_toward_cap` 落盘（见第 8 节），用于事后核验豁免是否被滥用。
@@ -200,7 +200,7 @@ approved ──► exec loop（Top-K 硬约束，flip 不占新名额）──�
 - **失败可见性（强制）**：第一名下单失败须落 `reason = ORDER_FAILED`，本轮名额**留空**，并输出 **Telegram/日志告警**——不得静默消耗一轮名额后无任何动作。
 - 补位规则（明确）：**默认不允许**被截断的候选在更高分候选下单失败后补位（**赢家通吃**、避免"静默降级"）。未来若开放补位，单独加 `ALLOW_FILL_IN=False`（**默认关**），**不与 cap 逻辑混写**。
 
-### 6.6 最短持续期闸门（S6，默认关）
+### 6.6 最短持续期闸门（S2，默认关）
 - 新增 env `MIN_SIGNAL_PERSIST_BARS`（整数，默认 `0`=关）。
 - 语义：同 pair、同方向须在**连续 N 个决策周期**出现方可开仓。每周期最多计一次；漏跑或跳过一个周期则重置为 1，相邻周期之间的重启不影响。状态文件 `logs/signal_persist_{profile}_{env}.json`，须排除在日志轮转之外。
 - 与现有机制区分（三者边界，互不替代）：本闸门是**入场前的"信号龄"**；`ROTATION_MIN_HOLD_BARS=8` 是 **eviction 侧的持有保护**；`set_cooldown`/post-exit lock 是**事后**冷却。
@@ -366,14 +366,19 @@ ROUTER_FLIP_EXEMPT:       run.env > 默认 0
 | R4 | 配置机制（demo/live 共用同一 profile） | **同意全部变更** | 第 7 节；优先级链不含已删的 run.env 层级 |
 | R5 | `HIGH_CORRELATION` | **Deferred，非本迭代** | spec 三处同步收敛（枚举 / 测试 / 影子日志契约） |
 | R6 | SL/TP 空间、R:R、点差入排名 | **非目标，延后下一迭代** | 2.2；先补 `sl_pips` / `spread` 落盘 |
+| R7 | 反手是否受方向守卫 | **受**（反手翻转带符号敞口） | 6.4；判定时先移除旧方向 |
+| R8 | 持续期闸门位置 | **移至 S2**（仲裁/轮换/截断之前）；所有候选先计数再过滤 | 第 5 节 |
+| R9 | 同 quote 冲突处理 | **不另设消解器**，方向守卫覆盖；守卫 + 币种桶单次遍历 | 6.2 |
+| R10 | 名额开关 | **删 `ROUTER_ENFORCE_CAP`，加 `ROUTER_FLIP_EXEMPT`**（默认 0=旧行为） | 第 7 节 |
+| R11 | 持续期计数重置 | **漏跑一个决策周期即重置为 1** | 6.6 |
 
-### 12.2 仍待裁定
-1. **`USE_TOP_PAIRS_ONLY` 重复计权**：`gap` 同时进入预筛、共识票和 `S` 项。方案 A：降低 `S` 权重；方案 B：实测全池成本后去掉预筛。**审核建议：两者暂不改。** "`S` 几乎无区分度"尚未验证（最小 gap 0.93 时 `S` 仍约在 27–100 之间），且降低 `W_S` 会使 `FINAL` 相对信念阈值和 `ROTATION_DELTA` 整体偏移。先记录 `score_parts`。
-2. **`ROUTER_ORDER_LEGACY` 旧顺序 A/B 开关**：是否新增（用于新旧顺序对照）。低优先。
-3. **`_rank_limit` 日志字段**：是否保留（作审计，不再作唯一约束）。
-4. **`fx_trade_bot.py`（历史遗留）是否清理**：建议只改 v685，并将 `Dockerfile` CMD 指向 v685。
-5. **反手被守卫拒绝时**：保留原仓（建议），还是只平不反？
-6. **实盘是否需要每日开仓上限**（因名额按单轮计）？
+### 12.2 待定项（均已给默认处理，不阻塞开发）
+1. **`USE_TOP_PAIRS_ONLY` 重复计权**：`gap` 同时进入预筛、共识票和 `S` 项。**决定：本迭代两者都不改，先记录 `score_parts` 再评估。** 依据：`S` 是否"几乎无区分度"尚未验证（最小 gap 0.93 时 `S` 仍约 27–100）；且降 `W_S` 会使 `FINAL` 相对信念阈值与 `ROTATION_DELTA` 整体偏移。数据到位后再在方案 A（降 `W_S`）/ B（去预筛）间选。
+2. **`ROUTER_ORDER_LEGACY` 旧顺序 A/B 开关**：**默认不加**（对照用，低优先）。
+3. **`_rank_limit` 日志字段**：**默认保留**作审计（不再作唯一约束）。
+4. **`fx_trade_bot.py`（历史遗留）清理**：**只改 v685**；建议同步把 `Dockerfile` CMD 指向 v685（另案）。
+5. **反手被守卫拒绝时**：默认**保留原仓、不平不反**（6.4）；若日后改"只平不反"另立开关。
+6. **实盘每日开仓上限**：因名额按单轮计（live=1 约 2.5h 可开满 10 仓），**列入观察**，先靠 `score_parts`/影子日志评估，本迭代**不加硬上限**。
 
 ### 12.3 观察项（不改代码，记入影子日志）
 - **FINAL 跨 pair 可比性**：排序 `c[0]=-FINAL` 降序成立的前提是 `FINAL` 跨 pair 可比；若不同 regime 下权重口径漂移，排序仍可用但解释力下降——记入影子日志观察即可，本迭代不改代码。
@@ -391,8 +396,8 @@ ROUTER_FLIP_EXEMPT:       run.env > 默认 0
 | 4 | 单轮名额 Entries/run | live=1, demo=3（按轮 per run） | 已同意 Agreed |
 | 5 | 名额控制位置 Where | 环境轴（`MAX_ENTRIES_LIVE/DEMO` + `--live`），非 profile/CLI Env-axis, not profile/CLI | 已同意 Agreed |
 | 6 | 最短持续期 Min persist | 新增 `MIN_SIGNAL_PERSIST_BARS`（默认关，先验 N=2） | 已同意 Agreed |
-| 7 | 反手名额 Flip quota | 不占新名额，但受方向守卫约束 Exempt from quota, not from guard | 守卫部分待确认 Confirm |
-| 8 | 冲突消解 Conflict | 经方向守卫保留最高分兼容者 Keep best via direction guard | 实现方式待确认 Confirm |
+| 7 | 反手名额 Flip quota | 不占新名额，但受方向守卫约束 Exempt from quota, not from guard | 已同意 Agreed |
+| 8 | 冲突消解 Conflict | 经方向守卫保留最高分兼容者 Keep best via direction guard | 已同意 Agreed |
 | 9 | 相关性拦截 Correlation (`HIGH_CORRELATION`) | Deferred，非本迭代 Deferred, out of scope | 已同意 Agreed |
 | 10 | SL/TP·R:R·点差入排名 Cost/RR in ranking | 非目标，延后下一迭代 Deferred to next iteration | 已同意 Agreed |
 | 11 | `USE_TOP_PAIRS_ONLY` 重复计权 Double-count | 方案 A（保留预筛 + FINAL 中降权 S）/ B | 待审批 Pending |
