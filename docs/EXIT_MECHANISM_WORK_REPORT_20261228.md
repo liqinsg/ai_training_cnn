@@ -3,7 +3,7 @@
 - 日期：2026-12-28
 - 范围：`run.env` / `fx_trade_bot_utils_v1.py` / `fx_trade_bot_v685.py`
 - 提交：`601213d` — *exit: disable age-based TIME_EXPIRY; slot release via ROTATION / DIRECTION_FLIP only*
-- 关联：`docs/WHIPSAW_FIX_WORK_REPORT_20261225.md`（第九章曾预警 MAX_HOLD_BARS「到期即平」风险）
+- 关联：`docs/whipsaw_cooldown/WHIPSAW_FIX_WORK_REPORT_20261225.md`（第九章曾预警 MAX_HOLD_BARS「到期即平」风险）
 
 ---
 

@@ -5,7 +5,7 @@
 | 日期 | 2026-12-30 |
 | 状态 | **方案待 Owner 批准；未改任何代码/参数/cron** |
 | 目标仓库 | `/home/ubuntu/projects/gemini_ai`（runner v3，独立于本仓库 `ai_training_cnn`） |
-| 关联文档 | [`2026-12-30_zero_entry_diagnosis.md`](./2026-12-30_zero_entry_diagnosis.md)、[`2026-12-30_A2_external_side_fallback_review.md`](./2026-12-30_A2_external_side_fallback_review.md) |
+| 关联文档 | [`2026-12-30_zero_entry_diagnosis.md`](./entry_arbitration/2026-12-30_zero_entry_diagnosis.md)、[`2026-12-30_A2_external_side_fallback_review.md`](./entry_arbitration/2026-12-30_A2_external_side_fallback_review.md) |
 | 性质 | 运维/配置级方案；本文件只做核查清单与步骤定义，具体代码改动以批准后的实施记录为准 |
 
 ---
@@ -165,7 +165,7 @@ PY
 | runner 配置 | `git switch` 回原分支 / 恢复备份配置文件 |
 | cron | 用 `~/crontab.bak.<ts>` 覆盖恢复原账户参数行 |
 | 账户 | 旧账户 6756 未受影响；新账户若开出测试仓，按 runner 既有平仓流程清理（Owner 确认后执行） |
-| v685 | 本方案不改动 v685 代码；A2 补丁按 `2026-12-30_A2_external_side_fallback_review.md` §5 独立回滚 |
+| v685 | 本方案不改动 v685 代码；A2 补丁按 `entry_arbitration/2026-12-30_A2_external_side_fallback_review.md` §5 独立回滚 |
 
 ## 7. 与 B 方案（放松参数）对比
 
@@ -188,8 +188,8 @@ PY
 
 ## 9. 关联证据
 
-- 诊断报告：`docs/2026-12-30_zero_entry_diagnosis.md`（H2 证实、§6-A、§6.4 Q1/Q2）
-- A2 评审：`docs/2026-12-30_A2_external_side_fallback_review.md`
+- 诊断报告：`docs/entry_arbitration/2026-12-30_zero_entry_diagnosis.md`（H2 证实、§6-A、§6.4 Q1/Q2）
+- A2 评审：`docs/entry_arbitration/2026-12-30_A2_external_side_fallback_review.md`
 - 代码：`utils/entry_arbitration.py` `arbitrate_exposure`（桶计数 L149–158、守卫 L178–187）
 - 参数：`run.env` `MAX_PER_CURRENCY=3`、`CCY_DIR_GUARD=1`
 - 账户定义：`config_oanda.py` L70–102；`.env` `OANDA_ACCOUNT_ID_*`

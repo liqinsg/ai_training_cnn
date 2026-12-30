@@ -2,7 +2,7 @@
 
 - 日期: 2026-12-28
 - 范围: 只审「手数 (lots/size)」轴 + 与「MAX_OPEN 仓位管理」的联动; **只出报告与方案, 不改任何代码**.
-- 关联文档: [EXIT_MECHANISM_WORK_REPORT_20261228.md](./EXIT_MECHANISM_WORK_REPORT_20261228.md)(到期强平排查), [WHIPSAW_FIX_WORK_REPORT_20261225.md](./WHIPSAW_FIX_WORK_REPORT_20261225.md)(TP 几何).
+- 关联文档: [EXIT_MECHANISM_WORK_REPORT_20261228.md](./EXIT_MECHANISM_WORK_REPORT_20261228.md)(到期强平排查), [WHIPSAW_FIX_WORK_REPORT_20261225.md](./whipsaw_cooldown/WHIPSAW_FIX_WORK_REPORT_20261225.md)(TP 几何).
 - 代码基线: `fx_trade_bot_v685.py` (import 的是 `fx_trade_bot_utils_v1`), commit `601213d`.
 
 ---

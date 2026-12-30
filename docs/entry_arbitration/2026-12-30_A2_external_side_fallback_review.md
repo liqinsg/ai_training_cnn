@@ -131,13 +131,13 @@ git restore --source=v2026d29 -- fx_trade_bot_v685.py tests/test_entry_arbitrati
 
 ## 6. 残留决策项（本补丁不覆盖）
 
-1. **A1 拆账户**（首选结构性解法）：runner v3 改用其他 demo 子账户，消除同账户外部仓。方案见 [`A1_runner_account_separation_plan.md`](./A1_runner_account_separation_plan.md)。
+1. **A1 拆账户**（首选结构性解法）：runner v3 改用其他 demo 子账户，消除同账户外部仓。方案见 [`A1_runner_account_separation_plan.md`](../A1_runner_account_separation_plan.md)。
 2. **B 参数放松**（次选、有代价）：`CCY_DIR_GUARD=0` / 提高 `MAX_PER_CURRENCY`；会放大 JPY/USD 同向扎堆与相关性回撤，需单独测算 Owner 批准。
 3. 若合并后连续多个周期候选均以 `CCY_BUCKET` 被拒，应启动 A1/B 评估，而非反复检查本补丁。
 
 ## 7. 证据索引
 
-- 诊断报告：`docs/2026-12-30_zero_entry_diagnosis.md` §2.2、§4-H1/H2、§6.4
+- 诊断报告：`docs/entry_arbitration/2026-12-30_zero_entry_diagnosis.md` §2.2、§4-H1/H2、§6.4
 - 代码：`fx_trade_bot_v685.py` 外部仓分支、`utils/entry_arbitration.py` `arbitrate_exposure` L117–203
 - 审计数据：`logs/entry_arbitration_pf-a_trend-focused.jsonl`（SGT 12-30：`CCY_DIR_CONFLICT` 29 / `CCY_BUCKET` 23 / `PERSIST_BARS_NOT_MET` 2）
 - 参数：`run.env` `MAX_PER_CURRENCY=3`、`CCY_DIR_GUARD=1`（本补丁未改）
