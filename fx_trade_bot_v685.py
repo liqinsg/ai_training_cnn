@@ -78,12 +78,15 @@ from utils.candidate_ranking import rank_candidates, reserve_rotation_slot
 from utils.entry_arbitration import (
     advance_persistence,
     arbitrate_exposure,
-    dir_sign,
     flip_direction_ok,
     net_ccy_signs,
+    net_exposure_counterfactual,
     persistence_gate_blocks,
     post_flip_position_on_book,
+    reconcile_post_flip_book,
+    rotation_evict_pool,
     rotation_slot_available,
+    split_flip_and_new_candidates,
     strength_gap,
     truncate_to_cap,
 )
@@ -5044,13 +5047,11 @@ def main():
     # 但必须通过方向守卫(判定时先移除该 pair 旧方向, 见 R7)。反手一律先于轮换与新
     # 开仓执行, 使 S4/S5/S6 看到的是"反手后"的真实持仓; 反手失败则复核实际持仓,
     # 再对后续新开仓重跑 S3(§5 S3b / §6.4 约束 3)。
-    _flip_ids = {
-        id(_c)
-        for _c in all_candidates
-        if _pending_flips.get(_c[3]) is not None or open_pos_by_oanda.get(_c[3], False)
-    }
-    _flips = [_c for _c in all_candidates if id(_c) in _flip_ids]
-    _new_pending = [_c for _c in all_candidates if id(_c) not in _flip_ids]
+    _flips, _new_pending = split_flip_and_new_candidates(
+        all_candidates,
+        pending_flips=_pending_flips,
+        open_pos_by_oanda=open_pos_by_oanda,
+    )
 
     for _c in _flips:
         (
@@ -5192,15 +5193,14 @@ def main():
                     f"({type(_qe).__name__}) — conservatively keeping the ORIGINAL "
                     f"position on the book"
                 )
-            if _is_open_now:
-                _was_on_book = bool(open_pos_by_oanda.get(oanda, False))
-                open_pos_by_oanda[oanda] = True
-                if not _was_on_book:
-                    open_pos_count += 1
-                if _restore_spec:
-                    _direction_by_oanda[oanda] = _restore_spec["direction"]
-            else:
-                _direction_by_oanda.pop(oanda, None)
+            open_pos_by_oanda, open_pos_count, _direction_by_oanda = reconcile_post_flip_book(
+                _is_open_now,
+                oanda=oanda,
+                open_pos_by_oanda=open_pos_by_oanda,
+                open_pos_count=open_pos_count,
+                direction_by_oanda=_direction_by_oanda,
+                restore_spec=_restore_spec,
+            )
 
     if flip_count_this_run:
         log.info(
@@ -5242,11 +5242,9 @@ def main():
             # 选最弱持仓 (当轮 FINAL 最低)。§6.3: 不得换出本轮刚反手的 pair
             # (否则可能刚反手完又被同轮轮换关掉, 造成无谓 churn), 也不换已不在
             # 账本上的 pair。池空 ⇒ 无可换出者, 直接放弃本次轮换。
-            _rot_pool = {
-                _o: _v
-                for _o, _v in held_scores.items()
-                if _o not in flipped_this_run and open_pos_by_oanda.get(_o, False)
-            }
+            _rot_pool = rotation_evict_pool(
+                held_scores, flipped_this_run, open_pos_by_oanda
+            )
             if not _rot_pool:
                 log.info(
                     "🔁 ROTATION SKIP: no eligible holding to evict "
@@ -5375,15 +5373,13 @@ def main():
         # net signed exposure IF this candidate were accepted, relative to the
         # PRE-run book so each candidate is an independent counterfactual. A
         # held-pair flip replaces its own pre-run leg first (设计 §8).
-        _net_after = dict(_net_signs)
-        _csgn = dir_sign(_c[4])
-        if _csgn != 0:
-            if _pre_run_open.get(_c[3], False):
-                _old = dir_sign(_pre_run_dir.get(_c[3]))
-                _net_after[_base] = _net_after.get(_base, 0) - _old
-                _net_after[_quote] = _net_after.get(_quote, 0) + _old
-            _net_after[_base] = _net_after.get(_base, 0) + _csgn
-            _net_after[_quote] = _net_after.get(_quote, 0) - _csgn
+        _net_after = net_exposure_counterfactual(
+            _c,
+            net_signs=_net_signs,
+            pre_run_open=_pre_run_open,
+            pre_run_dir=_pre_run_dir,
+            pair_parts=pair_parts,
+        )
         _audit_records.append(
             {
                 "ts": _audit_ts,

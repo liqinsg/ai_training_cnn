@@ -32,6 +32,16 @@ Stage C (设计 §10 C1–C3) adds the shortest-persistence gate (S2): C1 requir
 consecutive cycles (and exempts flips); C2 leaves legacy behaviour untouched when
 the switch is 0; C3 records would-be rejections in shadow mode without blocking.
 
+Stage F (design §4/§6) replaces the source/AST assertions for the flip safety
+fixes with behaviour-level orchestration scenarios. The four inline pieces of
+``main()`` that those scenarios exercise are extracted into pure module-level
+seams (``split_flip_and_new_candidates``, ``reconcile_post_flip_book``,
+``rotation_evict_pool``, ``net_exposure_counterfactual``) so the tests drive the
+SHIPPED functions through ``_run_flip_stage`` — a miniature orchestrator that
+mirrors ``main()`` :5047-5260 step for step against a fake broker. Wiring
+assertions at the bottom prove ``main()`` still calls those same seams at those
+points, so the harness exercises the real call chain, not a copy.
+
 Run:  python -m pytest tests/test_entry_arbitration.py -q
 """
 
@@ -49,9 +59,13 @@ from utils.entry_arbitration import (
     arbitrate_exposure,
     flip_direction_ok,
     net_ccy_signs,
+    net_exposure_counterfactual,
     persistence_gate_blocks,
     post_flip_position_on_book,
+    reconcile_post_flip_book,
+    rotation_evict_pool,
     rotation_slot_available,
+    split_flip_and_new_candidates,
     strength_gap,
     truncate_to_cap,
 )
@@ -126,6 +140,122 @@ _PART = {
     "EUR_JPY": ("EUR", "JPY"),
     "AUD_JPY": ("AUD", "JPY"),
 }
+
+
+# ── Stage F harness: a fake broker + a faithful mini-orchestrator ─────────────
+
+class _FakeBroker:
+    """Stand-in for the two OANDA calls the flip path makes (design §6.4).
+
+    * ``close``          → did the owned-position close succeed?
+    * ``open_reverse``   → the reverse order result (``OK`` / ``FAILED`` …);
+    * ``query``          → the post-flip position status, or RAISES to mimic a
+      network/gateway failure (the case the fix exists for).
+    """
+
+    def __init__(self, *, close_ok=True, open_result="OK",
+                 query_result="NONE", query_raises=False):
+        self.close_ok = close_ok
+        self.open_result = open_result
+        self.query_result = query_result
+        self.query_raises = query_raises
+
+    def close(self, oanda):
+        return self.close_ok
+
+    def open_reverse(self, oanda):
+        return self.open_result
+
+    def query(self, oanda):
+        if self.query_raises:
+            raise RuntimeError("broker query boom")
+        return self.query_result
+
+
+def _run_flip_stage(
+    all_candidates, *, pending_flips, open_pos_by_oanda, direction_by_oanda,
+    open_pos_count, restore_specs, pair_parts, broker,
+    max_open=10, max_entries=10, flip_exempt=False,
+    ccy_dir_guard=0, max_per_currency=0,
+):
+    """Mirror ``main()`` S3b (:5047-5221): split → flips → reconcile → S3 re-run.
+
+    Calls the SHIPPED seams in the shipped order so the scenarios exercise the
+    real execution path (only the broker and config are faked). Returns the
+    observable end state the §4 scenarios assert on.
+    """
+    open_pos = dict(open_pos_by_oanda)
+    dirs = dict(direction_by_oanda)
+    count = int(open_pos_count)
+    flipped_this_run = set()
+    arb_reason = {}
+    reject_sink = {}
+
+    flips, new_pending = split_flip_and_new_candidates(
+        all_candidates, pending_flips=pending_flips, open_pos_by_oanda=open_pos
+    )
+    for c in flips:
+        oanda, pair, direction = c[3], c[2], c[4]
+        detail = pending_flips.pop(oanda, None)
+        action, reason = flip_exec_plan(
+            flip_detail=detail,
+            already_executed=False,
+            is_open_owned=open_pos.get(oanda, False),
+            open_pos_count=count,
+            max_open=max_open,
+            entries_this_run=0,
+            max_entries=max_entries,
+            flip_exempt=flip_exempt,
+        )
+        if action == "SKIP":
+            arb_reason[id(c)] = reason
+            continue
+        if ccy_dir_guard and ccy_dir_guard > 0:
+            ok, _hit = flip_direction_ok(oanda, pair, direction, open_pos, dirs)
+            if not ok:
+                arb_reason[id(c)] = "CCY_DIR_CONFLICT"
+                continue
+        if not broker.close(oanda):
+            arb_reason[id(c)] = "FLIP_CLOSE_FAILED"
+            continue
+        # Close succeeded → the book reflects one-out before the reverse order.
+        open_pos[oanda] = False
+        count = max(0, count - 1)
+        flipped_this_run.add(oanda)
+        order = broker.open_reverse(oanda)
+        if order in ("FAILED", "REDUCED"):
+            if broker.query_raises:
+                is_open_now = post_flip_position_on_book(None, query_ok=False)
+            else:
+                is_open_now = post_flip_position_on_book(
+                    broker.query(oanda), query_ok=True
+                )
+            open_pos, count, dirs = reconcile_post_flip_book(
+                is_open_now, oanda=oanda, open_pos_by_oanda=open_pos,
+                open_pos_count=count, direction_by_oanda=dirs,
+                restore_spec=restore_specs.get(oanda),
+            )
+        else:
+            open_pos[oanda] = True
+            dirs[oanda] = direction
+
+    # S3 re-run: the NEW entries are re-checked against the POST-flip real book.
+    if new_pending and (ccy_dir_guard or max_per_currency):
+        new_pending = arbitrate_exposure(
+            new_pending, pair_parts=pair_parts, open_pos_by_oanda=open_pos,
+            direction_by_oanda=dirs, max_per_currency=max_per_currency,
+            ccy_dir_guard=ccy_dir_guard, reject_sink=reject_sink,
+        )
+    return {
+        "flips": flips,
+        "new_pending": new_pending,
+        "open_pos_by_oanda": open_pos,
+        "direction_by_oanda": dirs,
+        "open_pos_count": count,
+        "flipped_this_run": flipped_this_run,
+        "arb_reason": arb_reason,
+        "reject_sink": reject_sink,
+    }
 
 
 # ── A3 ──────────────────────────────────────────────────────────────────────
@@ -484,35 +614,218 @@ def test_signal_persist_save_is_locked_and_atomic():
     assert "_save_signal_persist(_persist_path, _ENV_SUFFIX, _persist_state)" in SRC
 
 
-# ── F1 — rotation never evicts a pair flipped this run ───────────────────────
+# ═══════════════════════════════════════════════════════════════════════════
+# Stage F — behaviour-level orchestration scenarios (design §4 / §6)
+# Each scenario states: INPUT · EXPECTED STATE CHANGE · REJECT REASON ·
+# ASSERTION BOUNDARY. The 5 execution-path scenarios drive the shipped seams
+# through `_run_flip_stage`; CCY_DIR_GUARD_SAME_QUOTE is pure only.
+# ═══════════════════════════════════════════════════════════════════════════
 
-def test_f1_rotation_excludes_just_flipped_pairs():
-    # The S4 eviction pool must be filtered by `flipped_this_run` (§6.3): a pair
-    # reversed this run must not be evicted by the SAME run's rotation.
-    assert "flipped_this_run" in SRC
-    tree = ast.parse(SRC)
-    main = next(
-        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main"
+# ── ROTATION_AFTER_FLIP ─────────────────────────────────────────────────────
+# INPUT: three held pairs, one (AUD_JPY) reversed earlier THIS run.
+# EXPECTED: the just-flipped pair is not evictable; the weakest OTHER wins.
+# REASON: the S4 pool excludes a pair flipped in the same run (no churn).
+# BOUNDARY: `flipped_this_run` + on-book filter; the flipped pair stays held.
+
+def test_stage_f_rotation_after_flip_keeps_flipped_pair():
+    held_scores = {
+        "AUD_JPY": {"pair": "AUD_JPY", "dir": "BUY", "final": 40.0},
+        "EUR_USD": {"pair": "EUR_USD", "dir": "BUY", "final": 50.0},
+        "GBP_USD": {"pair": "GBP_USD", "dir": "BUY", "final": 60.0},
+    }
+    open_pos = {o: True for o in held_scores}
+    flipped_this_run = {"AUD_JPY"}  # reversed earlier in the same run
+    pool = rotation_evict_pool(held_scores, flipped_this_run, open_pos)
+    assert "AUD_JPY" not in pool, "a just-flipped pair must never be evicted"
+    assert set(pool) == {"EUR_USD", "GBP_USD"}
+    # AUD_JPY carries the LOWEST FINAL, so an unfiltered pool would evict it
+    # first — it must survive while the weakest OTHER holding is chosen.
+    weakest = min(pool.items(), key=lambda kv: kv[1]["final"])[0]
+    assert weakest == "EUR_USD"
+    assert open_pos["AUD_JPY"] is True  # still on the ledger
+
+
+# ── POST_FLIP_QUERY_FAILURE ─────────────────────────────────────────────────
+# INPUT: a flip closes the owned position, the reverse FAILS, then the post-flip
+#        position query raises / returns the inconclusive ERROR status.
+# EXPECTED: the ORIGINAL position is conservatively kept (never a naked flat).
+# REASON: POST_FLIP_QUERY_FAILURE (conservative retention).
+# BOUNDARY: only a conclusive NONE releases; ERROR / exception keep.
+
+def test_stage_f_post_flip_query_failure_keeps_original_position():
+    c = _cand(80, "USD_JPY", "SELL")
+    for broker in (
+        _FakeBroker(open_result="FAILED", query_raises=True),     # query raised
+        _FakeBroker(open_result="FAILED", query_result="ERROR"),  # ERROR status
+    ):
+        out = _run_flip_stage(
+            [c], pending_flips={"USD_JPY": "opposite-signal"},
+            open_pos_by_oanda={"USD_JPY": True},
+            direction_by_oanda={"USD_JPY": "BUY"},
+            open_pos_count=1,
+            restore_specs={"USD_JPY": {"direction": "BUY"}},
+            pair_parts=_PART, broker=broker, ccy_dir_guard=1,
+        )
+        assert out["open_pos_by_oanda"]["USD_JPY"] is True
+        assert out["direction_by_oanda"]["USD_JPY"] == "BUY"
+        assert out["open_pos_count"] == 1
+
+
+def test_stage_f_post_flip_query_failure_releases_only_on_conclusive_flat():
+    # Contrast: a CONCLUSIVE flat (NONE) is the ONLY result that releases the pair.
+    c = _cand(80, "USD_JPY", "SELL")
+    out = _run_flip_stage(
+        [c], pending_flips={"USD_JPY": "opposite-signal"},
+        open_pos_by_oanda={"USD_JPY": True},
+        direction_by_oanda={"USD_JPY": "BUY"},
+        open_pos_count=1,
+        restore_specs={"USD_JPY": {"direction": "BUY"}},
+        pair_parts=_PART,
+        broker=_FakeBroker(open_result="FAILED", query_result="NONE"),
+        ccy_dir_guard=1,
     )
-    # `_rot_pool` (the filtered pool) must exist and be the source of the pick.
-    assert any(
-        isinstance(n, ast.Name) and n.id == "_rot_pool" for n in ast.walk(main)
-    ), "rotation must draw the weakest holding from a filtered pool"
+    assert out["open_pos_by_oanda"]["USD_JPY"] is False
+    assert "USD_JPY" not in out["direction_by_oanda"]
 
 
-# ── F2 — a failed / inconclusive post-flip query keeps the original position ──
+# ── POST_FLIP_S3_RERUN ──────────────────────────────────────────────────────
+# INPUT: one held USD_JPY long, a flip of it to SELL, and a NEW short GBP_JPY
+#        in the same run.
+# EXPECTED: the new entry is refused on the PRE-flip book but accepted on the
+#           POST-flip book (S3 re-run uses the real post-flip exposure).
+# REASON: after the flip the JPY net flips sign, so the guard no longer conflicts.
+# BOUNDARY: reject_sink reflects the POST-flip exposure, not the pre-flip one.
+
+def test_stage_f_post_flip_s3_rerun_uses_post_flip_book():
+    new_c = _cand(70, "GBP_JPY", "SELL")
+    # PRE-flip book: USD_JPY long → JPY net -1; a short GBP_JPY (adds +JPY)
+    # opposes it → refused.
+    pre_sink = {}
+    pre = arbitrate_exposure(
+        [new_c], pair_parts=_PART,
+        open_pos_by_oanda={"USD_JPY": True},
+        direction_by_oanda={"USD_JPY": "BUY"},
+        ccy_dir_guard=1, reject_sink=pre_sink,
+    )
+    assert pre == [] and pre_sink[id(new_c)] == "CCY_DIR_CONFLICT"
+
+    # Same run: flip USD_JPY → SELL (succeeds). The re-run sees USD_JPY short
+    # (JPY +1) → net JPY +1, so the short GBP_JPY now aligns and passes.
+    flip_c = _cand(90, "USD_JPY", "SELL")
+    out = _run_flip_stage(
+        [flip_c, new_c], pending_flips={"USD_JPY": "opposite-signal"},
+        open_pos_by_oanda={"USD_JPY": True},
+        direction_by_oanda={"USD_JPY": "BUY"},
+        open_pos_count=1, restore_specs={}, pair_parts=_PART,
+        broker=_FakeBroker(open_result="OK"), ccy_dir_guard=1,
+    )
+    assert out["direction_by_oanda"]["USD_JPY"] == "SELL"
+    assert "USD_JPY" in out["flipped_this_run"]
+    assert [c[2] for c in out["new_pending"]] == ["GBP_JPY"]
+    assert id(new_c) not in out["reject_sink"]
+
+
+# ── NET_EXPOSURE_COUNTERFACTUAL ─────────────────────────────────────────────
+# INPUT: a pre-run book snapshot + this-run candidates (incl. a held-pair flip).
+# EXPECTED: net_exposure_after equals the hand-computed counterfactual vs pre-run.
+# REASON: — (audit field); each candidate is independent over the SAME snapshot.
+# BOUNDARY: a held-pair flip first removes its own pre-run leg, then adds its new
+#           side; the pre-run snapshot is never mutated.
+
+def test_stage_f_net_exposure_counterfactual_matches_pre_run_snapshot():
+    pre_run_open = {"USD_JPY": True, "EUR_JPY": True}
+    pre_run_dir = {"USD_JPY": "BUY", "EUR_JPY": "BUY"}
+    net_signs, _ = net_ccy_signs(pre_run_open, pre_run_dir)  # JPY -2, USD +1, EUR +1
+
+    # (a) NEW entry (GBP_JPY SELL) on top of the pre-run book → JPY -1, GBP -1.
+    new_c = _cand(70, "GBP_JPY", "SELL")
+    after_new = net_exposure_counterfactual(
+        new_c, net_signs=net_signs, pre_run_open=pre_run_open,
+        pre_run_dir=pre_run_dir, pair_parts=_PART,
+    )
+    assert after_new["JPY"] == -1 and after_new["GBP"] == -1
+
+    # (b) HELD-pair flip (USD_JPY → SELL): its own leg is replaced first, then the
+    #     reverse is added → JPY flat, USD -1.
+    flip_c = _cand(90, "USD_JPY", "SELL")
+    after_flip = net_exposure_counterfactual(
+        flip_c, net_signs=net_signs, pre_run_open=pre_run_open,
+        pre_run_dir=pre_run_dir, pair_parts=_PART,
+    )
+    assert after_flip.get("JPY", 0) == 0 and after_flip["USD"] == -1
+
+    # Independence + purity: the snapshot is unchanged after both calls.
+    assert pre_run_open == {"USD_JPY": True, "EUR_JPY": True}
+    assert dict(net_signs) == {"JPY": -2, "USD": 1, "EUR": 1}
+
+
+# ── HELD_DUPLICATE_SIGNAL ───────────────────────────────────────────────────
+# INPUT: a held pair emits a SAME-direction duplicate signal (NOT a flip) while a
+#        genuinely new candidate is present in the same run.
+# EXPECTED: the duplicate is routed to the flip group and SKIPped as "duplicate";
+#           it bypasses S3 (kept.append) and is never double-opened.
+# REASON: owned position already open — duplicate.
+# BOUNDARY: distinguished from a real flip (no pending-flip detail); only the new
+#           entry reaches S3 / the quota.
+
+def test_stage_f_held_duplicate_signal_bypasses_s3_and_skips():
+    dup = _cand(90, "USD_JPY", "BUY")   # already held, same direction
+    new = _cand(70, "GBP_JPY", "BUY")   # genuinely new, aligns with the JPY leg
+    out = _run_flip_stage(
+        [dup, new], pending_flips={},           # no pending reverse for USD_JPY
+        open_pos_by_oanda={"USD_JPY": True},
+        direction_by_oanda={"USD_JPY": "BUY"},
+        open_pos_count=1, restore_specs={}, pair_parts=_PART,
+        broker=_FakeBroker(open_result="OK"), ccy_dir_guard=1,
+    )
+    # The held duplicate is classified with the flips, NOT the new entries...
+    assert any(c is dup for c in out["flips"])
+    assert all(c is not dup for c in out["new_pending"])
+    assert any(c is new for c in out["new_pending"])
+    # ...and is SKIPped as a duplicate (never re-opened / double-counted).
+    assert "duplicate" in out["arb_reason"][id(dup)]
+    assert out["open_pos_count"] == 1
+
+    # Direct S3 contract (reviewer addendum): a held candidate is kept by
+    # arbitrate_exposure WITHOUT being re-checked or rejected.
+    sink = {}
+    kept = arbitrate_exposure(
+        [dup], pair_parts=_PART, open_pos_by_oanda={"USD_JPY": True},
+        direction_by_oanda={"USD_JPY": "BUY"}, ccy_dir_guard=1, reject_sink=sink,
+    )
+    assert any(c is dup for c in kept)
+    assert id(dup) not in sink
+
+
+# ── CCY_DIR_GUARD_SAME_QUOTE ────────────────────────────────────────────────
+# INPUT: a held long EUR_USD + two same-quote (USD) candidates, strongest first.
+# EXPECTED: the weaker opposite-direction candidate is refused.
+# REASON: CCY_DIR_CONFLICT (directional guard) — the bucket is NOT the rule here.
+# BOUNDARY: reject_sink[id(rejected)] == "CCY_DIR_CONFLICT".
+
+def test_stage_f_ccy_dir_guard_same_quote_rejects_weaker_direction():
+    strong = _cand(90, "GBP_USD", "BUY")   # USD -1, aligned with the held leg
+    weak = _cand(70, "AUD_USD", "SELL")    # USD +1, opposes the net USD -1
+    sink = {}
+    kept = arbitrate_exposure(
+        [strong, weak], pair_parts=_PART,
+        open_pos_by_oanda={"EUR_USD": True},
+        direction_by_oanda={"EUR_USD": "BUY"},
+        max_per_currency=5,       # bucket explicitly OFF as the deciding rule
+        ccy_dir_guard=1, reject_sink=sink,
+    )
+    assert [c[2] for c in kept] == ["GBP_USD"]
+    assert sink[id(weak)] == "CCY_DIR_CONFLICT"
+
+
+# ── F2 pure-helper checks (retained from the pre-Stage-F suite) ──────────────
 
 def test_f2_inconclusive_query_keeps_original_position():
-    # A query that RAISED (query_ok=False) must NOT be folded into "position
-    # closed" — keep the original position so S3/S5/S6 never pass a conflicting
-    # new entry on a stale snapshot (§6.4 约束 3).
     assert post_flip_position_on_book(None, query_ok=False) is True
-    # `get_open_position` RETURNS ERROR on failure (it does not raise) — that is
-    # the real bug this fix closes: ERROR means "unknown", never "flat".
+    # `get_open_position` RETURNS ERROR on failure — ERROR means "unknown",
+    # never "flat".
     assert post_flip_position_on_book("ERROR", query_ok=True) is True
-    # Only a conclusive flat result releases the position.
     assert post_flip_position_on_book("NONE", query_ok=True) is False
-    # OPEN obviously stays on the book.
     assert post_flip_position_on_book("OPEN", query_ok=True) is True
 
 
@@ -527,10 +840,29 @@ def test_f2_accepts_positionstatus_enum():
     assert post_flip_position_on_book(PositionStatus.NONE, query_ok=True) is False
 
 
-def test_f2_bot_uses_conservative_helper_not_open_equality():
-    # The bot must route the post-flip book decision through the helper; the old
-    # `_still == PositionStatus.OPEN` comparison folded ERROR into "flat".
-    assert "post_flip_position_on_book(" in SRC
+# ── wiring: main() routes the execution path through the shipped seams ───────
+
+def test_stage_f_bot_calls_extracted_seams():
+    # The Stage F harness drives these exact functions; assert main() calls them
+    # (else the harness would be testing a copy of the logic).
+    tree = ast.parse(SRC)
+    main = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main"
+    )
+    called = {
+        n.func.id
+        for n in ast.walk(main)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+    }
+    assert {
+        "split_flip_and_new_candidates",
+        "reconcile_post_flip_book",
+        "rotation_evict_pool",
+        "net_exposure_counterfactual",
+        "post_flip_position_on_book",
+    } <= called
+    # The old `_still == PositionStatus.OPEN` equality (which folded ERROR into
+    # "flat") must be gone — the decision goes through the conservative helper.
     assert "_still == PositionStatus.OPEN" not in SRC
 
 

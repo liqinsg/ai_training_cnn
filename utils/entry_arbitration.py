@@ -275,3 +275,102 @@ def post_flip_position_on_book(status, *, query_ok):
         return True
     name = getattr(status, "name", None) or str(status)
     return str(name).strip().upper() != "NONE"
+
+
+def split_flip_and_new_candidates(all_candidates, *, pending_flips, open_pos_by_oanda):
+    """S3b split — separate reverse/held candidates from genuinely new ones (§5).
+
+    A candidate belongs to the flip group when it is a pending reversal for its
+    instrument OR the instrument is already on the book; everything else is a NEW
+    entry. The flip group executes first (S3b) and is then re-checked against the
+    real post-flip book, while the new group is the only one that consumes the
+    single-run quota. A held DUPLICATE that is not a pending reversal stays in the
+    flip group and is later SKIPped by ``_flip_exec_plan`` ("duplicate") rather
+    than double-opened. Returns ``(flips, new_pending)`` in scan order.
+    """
+    flip_ids = {
+        id(c)
+        for c in all_candidates
+        if pending_flips.get(c[3]) is not None or open_pos_by_oanda.get(c[3], False)
+    }
+    flips = [c for c in all_candidates if id(c) in flip_ids]
+    new_pending = [c for c in all_candidates if id(c) not in flip_ids]
+    return flips, new_pending
+
+
+def reconcile_post_flip_book(
+    is_open_now,
+    *,
+    oanda,
+    open_pos_by_oanda,
+    open_pos_count,
+    direction_by_oanda,
+    restore_spec,
+):
+    """Fold the REAL post-flip position into the local book (§6.4 约束 3).
+
+    Called after a FAILED/REDUCED reverse, once ``post_flip_position_on_book``
+    (conservatively) decided whether the original position is still open:
+
+    * still open → mark it on the book, bump the count ONLY when it was not
+      already counted (no double count), and restore its direction from the
+      pre-flip snapshot when one exists;
+    * conclusively flat → drop its direction from the book.
+
+    Pure: returns fresh ``(open_pos_by_oanda, open_pos_count, direction_by_oanda)``
+    so the caller never validates a later new entry against a stale snapshot.
+    """
+    open_after = dict(open_pos_by_oanda)
+    dir_after = dict(direction_by_oanda)
+    count_after = int(open_pos_count)
+    if is_open_now:
+        was_on_book = bool(open_after.get(oanda, False))
+        open_after[oanda] = True
+        if not was_on_book:
+            count_after += 1
+        if restore_spec:
+            dir_after[oanda] = restore_spec["direction"]
+    else:
+        dir_after.pop(oanda, None)
+    return open_after, count_after, dir_after
+
+
+def rotation_evict_pool(held_scores, flipped_this_run, open_pos_by_oanda):
+    """S4 eviction pool — held pairs eligible to be rotated OUT (§6.3).
+
+    Excludes a pair reversed this same run (a just-flipped pair must not be
+    evicted by the same run's rotation — needless churn) and any pair no longer
+    on the book. An empty result means "nothing to evict", so the caller abandons
+    the rotation rather than closing a position for no new entry.
+    """
+    return {
+        o: v
+        for o, v in held_scores.items()
+        if o not in flipped_this_run and open_pos_by_oanda.get(o, False)
+    }
+
+
+def net_exposure_counterfactual(
+    candidate, *, net_signs, pre_run_open, pre_run_dir, pair_parts
+):
+    """§8 audit — net signed exposure IF this candidate were accepted.
+
+    Each candidate is an independent counterfactual over the SAME pre-run book
+    (``_pre_run_open`` / ``_pre_run_dir``), so the whole audit is recomputable
+    from the JSONL alone. A held-pair flip first removes that pair's own pre-run
+    leg (the flip replaces it), then adds the candidate's side. An unknown side
+    contributes nothing (``dir_sign`` → 0).
+    """
+    base, quote = pair_parts.get(candidate[2], ("", ""))
+    oanda = candidate[3]
+    c_sgn = dir_sign(candidate[4])
+    net_after = dict(net_signs)
+    if c_sgn == 0:
+        return net_after
+    if pre_run_open.get(oanda, False):
+        old = dir_sign(pre_run_dir.get(oanda))
+        net_after[base] = net_after.get(base, 0) - old
+        net_after[quote] = net_after.get(quote, 0) + old
+    net_after[base] = net_after.get(base, 0) + c_sgn
+    net_after[quote] = net_after.get(quote, 0) - c_sgn
+    return net_after

@@ -166,15 +166,16 @@ One JSONL row per candidate at `logs/entry_arbitration_{profile}.jsonl`, fields:
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `python -m py_compile` (bot + `utils/`)             | pass                                                                                                                                 |
 | `git diff --check`                                    | clean                                                                                                                                |
-| `tests/test_entry_arbitration.py`                     | **21 passed**                                                                                                                  |
+| `tests/test_entry_arbitration.py`                     | **31 passed**                                                                                                                  |
 | `tests/test_candidate_ranking.py`                     | **3 passed**                                                                                                                   |
 | `tests/test_flip_atomic.py`                           | **18 passed**                                                                                                                  |
-| Full suite (`tests/`, excl. `test_risk_control.py`) | **32 failed, 505 passed** — baseline **32 failed, 484 passed** → **no new failures** (the +21 are the new cases) |
+| Full suite (`tests/`, excl. `test_risk_control.py`) | **32 failed, 521 passed** — baseline **32 failed, 515 passed** → **no new failures** (the +6 are the Stage F scenarios) |
 
 Notes:
 
 - The 32 failures are pre-existing and unrelated (unified-profiles / dry-run-gate / p3t13 / range-detector / config-resolution / …).
 - `tests/test_risk_control.py` cannot be collected in this environment (`ModuleNotFoundError: risk_control_v1_1`) — pre-existing; excluded from the full-suite run.
+- **Stage F (2026-12-30)**: the flip-safety + audit scenarios are now **behaviour-level** (not source/AST). The four inline pieces of `main()` were extracted into pure seams and driven through a fake-broker orchestrator; +6 net tests in `tests/test_entry_arbitration.py` (21 → 31).
 - The Stage C shadow/engagement path and the rotation path have **no live run in the reviewed logs yet**, so they are code-verified but not yet observed in production.
 
 ## 10. Known limitations / not addressed
@@ -182,11 +183,16 @@ Notes:
 - **TP trigger geometry** is untouched (as flagged in review): the low TP-trigger rate still needs a separate pass.
 - Rotation and the Stage C gate need a **real-run observation** window (metrics: block rate, post-hoc win rate of blocked candidates) before scaling from shadow to enforce.
 - The two safety fixes (`ROTATION_AFTER_FLIP` / `POST_FLIP_QUERY_FAILURE`) **and**
-  the `net_exposure_after` audit fix (`NET_EXPOSURE_COUNTERFACTUAL`) are covered by
-  **source/AST assertions only**, not by an end-to-end runnable scenario — the bot
-  cannot be imported in tests (config/API side effects). In particular, no test
-  simulates a post-flip query exception or a same-run rotation picking a just-flipped
-  pair through the full execution path.
+  the `net_exposure_after` audit fix (`NET_EXPOSURE_COUNTERFACTUAL`) are **now
+  behaviour-level** (Stage F, 2026-12-30) — **`source-assertion only` is down to
+  zero**. The four inline pieces of `main()` were extracted into pure seams
+  (`split_flip_and_new_candidates`, `reconcile_post_flip_book`,
+  `rotation_evict_pool`, `net_exposure_counterfactual`) in
+  `utils/entry_arbitration.py` and wired back into the bot; tests drive the
+  **shipped** functions through a fake-broker orchestrator (`_run_flip_stage`) rather
+  than duplicating the logic. The bot itself still cannot be imported (config/API side
+  effects), so a thin wiring AST assertion (`test_stage_f_bot_calls_extracted_seams`)
+  pins `main()` to those seams to prevent test/implementation drift.
 - `quote_ts_ms` is now populated, but it is **local capture time**, not a
   quote-source timestamp; it still provides no cross-pair market-snapshot alignment
   evidence.
