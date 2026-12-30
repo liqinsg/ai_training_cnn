@@ -19,6 +19,9 @@ def reserve_rotation_slot(candidates, trigger_oanda, open_pos_by_oanda):
     pair cannot take the slot if the trigger's order fails.
     """
     trigger = [c for c in candidates if c[3] == trigger_oanda]
+    # Defensive retention: current callers pass `_new_pending`, which already
+    # excludes flip ids, so this held branch is presently unreachable. Keep it
+    # as a guardrail against future call-path changes during validation.
     held = [
         c
         for c in candidates

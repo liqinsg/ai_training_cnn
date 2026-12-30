@@ -101,16 +101,16 @@ default** (what the bot does with no `run.env`) is not the same as the **effecti
 value now** (what the checked-in `run.env` sets). They differ for
 `MAX_PER_CURRENCY` and `CCY_DIR_GUARD`.
 
-| Key                           | Code default                  | Effective now (`run.env`) | Effect / reversibility                                                                                                                                                                                                            |
-| ----------------------------- | ----------------------------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MAX_ENTRIES`               | **1**                   | 1 (unset → default)        | Single-run NEW-entry quota. Priority: CLI `-m/--max-entries` > `run.env MAX_ENTRIES` > default 1. The profile `MAX_ENTRIES_THIS_RUN` axis is **not consulted** (see §7). **Never falls back to `MAX_OPEN`.** |
-| `MAX_OPEN`                  | 10                            | 10                          | Concurrent capacity (unchanged).                                                                                                                                                                                                  |
-| `MAX_PER_CURRENCY`          | **0 (off / unlimited)** | **3**                 | `0` = no per-currency cap; `>0` caps net units per currency.                                                                                                                                                                  |
-| `CCY_DIR_GUARD`             | **0 (off)**             | **1**                 | `0` disables the directional currency guard; `>0` enables it.                                                                                                                                                                 |
-| `ROUTER_FLIP_EXEMPT`        | 0                             | 0                           | 1 = flips exempt from the single-run quota (old behaviour = 0).                                                                                                                                                                   |
-| `ROUTER_CONFLICT_KEEP_BEST` | 0                             | 0                           | 1 = guard keeps the best of a same-quote group instead of clearing the group.                                                                                                                                                     |
-| `MIN_SIGNAL_PERSIST_BARS`   | 0                             | 0                           | Gate off (legacy). `>0` enables the N-cycle persistence gate.                                                                                                                                                                   |
-| `MIN_SIGNAL_PERSIST_SHADOW` | 1                             | 1                           | With N>0: record would-be rejections only, do not block.                                                                                                                                                                          |
+| Key                           | Code default                         | Effective now (`run.env`) | Effect / reversibility                                                                                                                                                                                                                       |
+| ----------------------------- | ------------------------------------ | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MAX_ENTRIES`                 | **1**                                | 1 (unset -> default)      | Single-run NEW-entry quota. Priority: CLI `-m/--max-entries` > `run.env MAX_ENTRIES` > default 1. The profile `MAX_ENTRIES_THIS_RUN` axis is **not consulted** (see §7). **Never falls back to `MAX_OPEN`.**                            |
+| `MAX_OPEN`                    | **profile base 6**                   | **10**                    | Concurrent capacity (unchanged). Priority: CLI > `run.env MAX_OPEN` > profile base. Also subject to **dynamic adjustment**: `MAX_OPEN_DYNAMIC` defaults ON for profiles 2/3, reducing `base-2` in wide/extreme volatility tiers.         |
+| `MAX_PER_CURRENCY`            | **0 (off / unlimited)**              | **3**                     | `0` = no per-currency cap; `>0` caps net units per currency.                                                                                                                                                                               |
+| `CCY_DIR_GUARD`               | **0 (off)**                          | **1**                     | `0` disables the directional currency guard; `>0` enables it.                                                                                                                                                                                |
+| `ROUTER_FLIP_EXEMPT`          | 0                                    | **1**                     | `1` = flips exempt from the single-run quota; `0` = old behaviour.                                                                                                                                                                            |
+| `ROUTER_CONFLICT_KEEP_BEST`   | 0                                    | 0                         | `1` = guard keeps the best of a same-quote group instead of clearing the group.                                                                                                                                                                |
+| `MIN_SIGNAL_PERSIST_BARS`     | 0                                    | **2**                     | `0` = gate off (legacy). `>0` enables the N-cycle persistence gate.                                                                                                                                                                           |
+| `MIN_SIGNAL_PERSIST_SHADOW`   | 1                                    | **0**                     | With N>0: `1` = shadow only, `0` = real blocking. Current live setting is **real blocking**.                                                                                                                                                 |
 
 **Config priority invariant:** `CLI > run.env > config profile > code default`.
 
@@ -141,18 +141,19 @@ quota truncation) carry no switch (rollback = `revert`).
    - **Unchanged:** the `--live` flag still selects the broker *account/endpoint*; only
      the *decision logic* is unified. This supersedes design §7.0–§7.2 (the
      `MAX_ENTRIES_LIVE` / `MAX_ENTRIES_DEMO` env axis and its priority).
-2. **Audit completeness (D2).** The audit row emits `net_exposure_after` — the net
+2. **Audit completeness (`NET_EXPOSURE_COUNTERFACTUAL`).** The audit row emits `net_exposure_after` — the net
    signed currency exposure **if the candidate were accepted, relative to the PRE-run
    book** (a held-pair flip replaces its own pre-run leg first) — plus `quote_ts_ms`
-   (reserved for future snapshot alignment) and the full §8 field set.
+   (local capture time, not a quote-source timestamp) and the full §8 field set.
    - **Corrected 2026-12-29:** the value is now computed from a **pre-run snapshot**.
      The earlier version based it on the *post-run* book and then re-added the
      candidate; because this-run NEW entries do not register their direction,
      `net_ccy_signs` silently dropped them from the base, so the figure was neither the
      true post-run exposure nor an independent per-candidate counterfactual. The
      pre-run base fixes both and makes each row independent.
-   - `quote_ts_ms` is currently a hard-coded `null` (reserved), so it does **not** yet
-     provide market-snapshot alignment evidence.
+   - `quote_ts_ms` is now populated, but its semantics are narrow: the live path writes
+     local `time.time()`, and the fallback uses the last data-row DatetimeIndex. It
+     does **not** provide market-snapshot alignment evidence across pairs.
 
 ## 8. Audit / observability
 
@@ -180,13 +181,15 @@ Notes:
 
 - **TP trigger geometry** is untouched (as flagged in review): the low TP-trigger rate still needs a separate pass.
 - Rotation and the Stage C gate need a **real-run observation** window (metrics: block rate, post-hoc win rate of blocked candidates) before scaling from shadow to enforce.
-- The two safety fixes (F1/F2) **and** the `net_exposure_after` audit fix (D2) are
-  covered by **source/AST assertions only**, not by an end-to-end runnable scenario —
-  the bot cannot be imported in tests (config/API side effects). In particular, no test
+- The two safety fixes (`ROTATION_AFTER_FLIP` / `POST_FLIP_QUERY_FAILURE`) **and**
+  the `net_exposure_after` audit fix (`NET_EXPOSURE_COUNTERFACTUAL`) are covered by
+  **source/AST assertions only**, not by an end-to-end runnable scenario — the bot
+  cannot be imported in tests (config/API side effects). In particular, no test
   simulates a post-flip query exception or a same-run rotation picking a just-flipped
   pair through the full execution path.
-- `quote_ts_ms` is a reserved hard-coded `null`; it provides no market-snapshot
-  alignment evidence yet.
+- `quote_ts_ms` is now populated, but it is **local capture time**, not a
+  quote-source timestamp; it still provides no cross-pair market-snapshot alignment
+  evidence.
 
 ## 11. Rollback
 

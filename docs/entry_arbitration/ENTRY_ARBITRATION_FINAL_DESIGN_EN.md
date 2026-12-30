@@ -53,7 +53,7 @@ The current entry decision logic in `fx_trade_bot_v685.py` scans multiple pairs,
 ### 2.1 Goals
 1. **Single arbitration entry point**: after `all_candidates` is built → one pure function performs ranking + exposure arbitration + quota truncation, returning `(approved, rejected_with_reason, audit)`.
 2. **Decouple capacity from throttling**: `MAX_OPEN` (concurrent capacity, kept at 10, unchanged) ≠ `MAX_ENTRIES` (single-run new-entry quota).
-3. **Environment-based quota**: any `--live` leg = 1, demo = 3, selected by the `--live` flag (see 7). `crontab.20261125` currently runs profiles 1 and 2 live.
+3. **Unified quota** (review decision 2026-12-29): both the demo and live legs use a single value **1**; entry logic **no longer branches on `--live`** (the former `MAX_ENTRIES_LIVE` / `MAX_ENTRIES_DEMO` axis was not adopted — see the §7 erratum). `crontab.20261125` currently runs profiles 1 and 2 live.
 4. **Minimum entry persistence**: add `MIN_SIGNAL_PERSIST_BARS`; a candidate must appear for N consecutive decision cycles before a position can be opened (default off).
 5. **Auditable**: every candidate's selection / rejection has a structured reason.
 6. **Reversible**: all new behavior has env switches, defaulting to the old behavior.
@@ -98,7 +98,7 @@ Construction site `:4302-4316`, fixed 11-element fields:
 | Name | Code default | run.env current value | Semantics |
 |---|---|---|---|
 | `MAX_OPEN` | profile=6 | **10** | concurrent position capacity (**unchanged this time**) |
-| `MAX_ENTRIES` | profile `MAX_ENTRIES_THIS_RUN`=3 | **10** | single-run new-entry quota (**to be changed this time**) |
+| `MAX_ENTRIES` | 1 | **1** (both legs unified) | single-run new-entry quota (demo/live unified; profile `MAX_ENTRIES_THIS_RUN` no longer consulted; **old profile=3 / run.env=10 superseded** — see the §7 erratum) |
 | `MAX_PER_CURRENCY` | 0 (off) | 3 | currency bucket concurrency cap (direction-agnostic count) |
 | `CCY_DIR_GUARD` | 0 (off) | 1 | directional currency exposure guard |
 | `ROTATION_ENABLED` | 1 | 1 | master switch for cross-pair rotation |
@@ -111,6 +111,26 @@ Construction site `:4302-4316`, fixed 11-element fields:
 | `FLIP_LOCK_HOURS` | — | 2 | lock after a flip |
 
 **Load priority (global iron rule)**: `CLI > run.env > config profile > code default`; `config_oanda.py:56-57` uses `load_dotenv(..., override=False)` to load `.env` then `run.env` in order (values already set in the process environment are not overridden).
+
+### 3.4 Live production Effective Config Snapshot (2026-12-30)
+
+> Source: current `run.env` + code/profile; replaces the stale §6 snapshot in `ENTRY_ARBITRATION_WORK_SUMMARY_20261229_EN.md`.
+
+| Key | run.env now | Code default | Active? | Note |
+|---|---|---|---|---|
+| `MAX_ENTRIES` | commented (`run.env:66`) → 1 | 1 | ✅ 1 | CLI > run.env > default; profile `MAX_ENTRIES_THIS_RUN` not consulted |
+| `MAX_OPEN` | 10 (override) | profile base 6 | ✅ 10 (base; dynamic may adjust) | Priority CLI > run.env > profile; `run.env:56` overrides the profile's 6 to 10; dynamic `MAX_OPEN_DYNAMIC` (default `PROFILE_ID in (2,3)` = ON, overridable via `OPT_MAX_OPEN_DYNAMIC`) → `base−2` in wide/extreme tiers (floor 1) |
+| `ROUTER_FLIP_EXEMPT` | 1 | 0 | ✅ 1 | `run.env:75` |
+| `ROUTER_CONFLICT_KEEP_BEST` | 0 | 0 | ❌ legacy | `run.env:83` (D3 inactive) |
+| `MIN_SIGNAL_PERSIST_BARS` | 2 | 0 | ✅ 2 | `run.env:96` |
+| `MIN_SIGNAL_PERSIST_SHADOW` | 0 | 1 | ✅ real block | `run.env:97` shadow detail still written |
+| `MAX_PER_CURRENCY` | 3 | 0(off) | ✅ 3 | `run.env:211` |
+| `CCY_DIR_GUARD` | 1 | 0(off) | ✅ | `run.env:227` |
+| `ROTATION_ENABLED/DELTA/MIN_HOLD_BARS` | 1/25/8 | — | ✅ | `run.env:118-121` |
+| `MAX_HOLD_BARS` | 0 | 12 | ✅ expiry-off | `run.env:108` |
+| `USE_TOP_PAIRS_ONLY` | code default True | True | ✅ pre-screen | `v685:475` |
+
+> Deltas vs the work-summary §6 (stale): `ROUTER_FLIP_EXEMPT` 0→**1**; `MIN_SIGNAL_PERSIST_BARS` 0→**2**; `MIN_SIGNAL_PERSIST_SHADOW` 1→**0**; `quote_ts_ms` "always null"→ **populated (local capture time)**; `MAX_ENTRIES` profile=3 / run.env=10 → **unified 1**; `MAX_OPEN` wording corrected from "code default 10" to "profile base 6 / run.env override 10 / dynamic ON (profiles 2/3)".
 
 ---
 
@@ -304,7 +324,7 @@ One JSONL line per candidate (`logs/entry_arbitration_{profile}.jsonl`; demo/liv
 | `score_parts` | `S, R, G, A, X, M` |
 | `was_flip` | whether it is a flip (for cap-semantics verification) |
 | `counts_toward_cap` | whether it counts toward the single-run quota |
-| `quote_ts_ms` | quote snapshot time for this candidate (ms) — the live quote time when available, else the last closed bar's open time (no longer always `null`) |
+| `quote_ts_ms` | **local capture time** (ms) — the live path uses `time.time()`, else the last data row's DatetimeIndex (no longer always `null`). **Note: this is not a quote-source timestamp and does not prove cross-pair snapshot alignment** |
 | `persist_count` / `would_block` | Stage C persistence evidence: this run's consecutive-cycle count for the `pair`/`direction` / whether it would be blocked under forced enforcement (`null` when the candidate was dropped at the strength gate) |
 | `persist_bars` / `persist_shadow` | the switch values that produced this row (`MIN_SIGNAL_PERSIST_BARS` / `MIN_SIGNAL_PERSIST_SHADOW`) |
 | `ccy_dir_guard` / `router_flip_exempt` | the switch values that produced this row (`CCY_DIR_GUARD` / `ROUTER_FLIP_EXEMPT`) |

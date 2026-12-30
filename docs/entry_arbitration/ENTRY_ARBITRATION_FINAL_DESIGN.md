@@ -51,7 +51,7 @@
 ### 2.1 目标
 1. **单一仲裁入口**：`all_candidates` 构建后 → 一个纯函数完成排序 + 敞口仲裁 + 名额截断，返回 `(approved, rejected_with_reason, audit)`。
 2. **容量与节流解耦**：`MAX_OPEN`（并发容量，维持 10 不动）≠ `MAX_ENTRIES`（单轮新开名额）。
-3. **环境化名额**：任何 `--live` 腿 = 1，demo = 3，由 `--live` 标志选择（见第 7 节）。`crontab.20261125` 当前实盘运行 profile 1 和 2。
+3. **统一名额**（评审决定 2026-12-29）：demo / live 两腿统一 = 1，**不再按 `--live` 区分**（旧 `MAX_ENTRIES_LIVE/DEMO` 方案未采用，详见 §7 勘误）。`crontab.20261125` 当前实盘运行 profile 1 和 2。
 4. **入场最短持续期**：新增 `MIN_SIGNAL_PERSIST_BARS`，候选须连续出现 N 个决策周期方可开仓（默认关）。
 5. **可审计**：每个候选的入选/淘汰均有结构化原因。
 6. **可逆**：所有新行为有 env 开关，默认等于旧行为。
@@ -96,7 +96,7 @@
 | 名称 | 代码默认 | run.env 现值 | 语义 |
 |---|---|---|---|
 | `MAX_OPEN` | profile=6 | **10** | 并发持仓容量（**本次不动**） |
-| `MAX_ENTRIES` | profile `MAX_ENTRIES_THIS_RUN`=3 | **10** | 单轮新开名额（**本次要改**） |
+| `MAX_ENTRIES` | 1 | **1**（两腿统一） | 单轮新开名额（demo/live 统一；profile `MAX_ENTRIES_THIS_RUN` 不再咨询；**旧 profile=3 / run.env=10 已取代**，详见 §7 勘误） |
 | `MAX_PER_CURRENCY` | 0（关） | 3 | 币种桶并发上限（方向无关计数） |
 | `CCY_DIR_GUARD` | 0（关） | 1 | 方向性币种敞口守卫 |
 | `ROTATION_ENABLED` | 1 | 1 | 跨对轮换总开关 |
@@ -109,6 +109,26 @@
 | `FLIP_LOCK_HOURS` | — | 2 | 反手后锁定 |
 
 **加载优先级（全局铁律）**：`CLI > run.env > config profile > 代码默认`；`config_oanda.py:56-57` 用 `load_dotenv(..., override=False)` 依次加载 `.env`、`run.env`（进程环境已设的值不被覆盖）。
+
+### 3.4 生产生效配置快照（Effective Config Snapshot，2026-12-30）
+
+> 来源：`run.env` 现值 + 代码/profile；用于替代 `ENTRY_ARBITRATION_WORK_SUMMARY_20261229_EN.md §6` 的过期快照。
+
+| 键 | run.env 现值 | 代码默认 | 生效? | 备注 |
+|---|---|---|---|---|
+| `MAX_ENTRIES` | 注释（`run.env:66`）→ 1 | 1 | ✅ 1 | CLI > run.env > 默认；profile `MAX_ENTRIES_THIS_RUN` 不咨询 |
+| `MAX_OPEN` | 10（覆盖） | profile 基值 6 | ✅ 10（基值，动态可再调） | 优先级 CLI > run.env > profile；`run.env:56` 把 profile 的 6 覆盖为 10；动态调整 `MAX_OPEN_DYNAMIC`（默认 `PROFILE_ID in (2,3)`=ON，`OPT_MAX_OPEN_DYNAMIC` 覆盖）→ wide/extreme 档 `base−2`（地板 1） |
+| `ROUTER_FLIP_EXEMPT` | 1 | 0 | ✅ 1 | `run.env:75` |
+| `ROUTER_CONFLICT_KEEP_BEST` | 0 | 0 | ❌ 旧行为 | `run.env:83`（D3 未生效） |
+| `MIN_SIGNAL_PERSIST_BARS` | 2 | 0 | ✅ 2 | `run.env:96` |
+| `MIN_SIGNAL_PERSIST_SHADOW` | 0 | 1 | ✅ 实仓拦截 | `run.env:97` 影子明细仍写 |
+| `MAX_PER_CURRENCY` | 3 | 0(关) | ✅ 3 | `run.env:211` |
+| `CCY_DIR_GUARD` | 1 | 0(关) | ✅ | `run.env:227` |
+| `ROTATION_ENABLED/DELTA/MIN_HOLD_BARS` | 1/25/8 | — | ✅ | `run.env:118-121` |
+| `MAX_HOLD_BARS` | 0 | 12 | ✅ 禁用到期强平 | `run.env:108` |
+| `USE_TOP_PAIRS_ONLY` | 代码默认 True | True | ✅ 预筛 | `v685:475` |
+
+> 与总结 §6 的过期差异：`ROUTER_FLIP_EXEMPT` 0→**实 1**；`MIN_SIGNAL_PERSIST_BARS` 0→**实 2**；`MIN_SIGNAL_PERSIST_SHADOW` 1→**实 0**；`quote_ts_ms` "恒 null"→ **已填充（本机采集时刻）**；`MAX_ENTRIES` profile=3 / run.env=10 → **统一 1**；`MAX_OPEN` 口径由"代码默认 10"更正为"profile 基值 6 / run.env 覆盖 10 / 动态调整 ON（profile 2/3）"。
 
 ---
 
@@ -301,7 +321,7 @@ ROUTER_CONFLICT_KEEP_BEST: run.env > 默认 0
 | `score_parts` | `S, R, G, A, X, M` |
 | `was_flip` | 是否反手（用于 cap 语义核验） |
 | `counts_toward_cap` | 是否计入单轮名额 |
-| `quote_ts_ms` | 本候选报价快照时间（ms）——优先取实时报价时刻，回退取最后已收盘 K 线开盘时间（不再恒为 `null`） |
+| `quote_ts_ms` | **本机采集时刻**（ms）——live 路径取 `time.time()`，回退取最后一根数据行 DatetimeIndex（不再恒为 `null`）。**注：非报价源时间戳，不能证明跨 pair 快照对齐** |
 | `persist_count` / `would_block` | Stage C 持续期证据：本轮该 `pair`/`direction` 的连续周期计数 / 若强制拦截是否会被拦（候选在 strength 处即被弃时为 `null`） |
 | `persist_bars` / `persist_shadow` | 生成该行的开关取值（`MIN_SIGNAL_PERSIST_BARS` / `MIN_SIGNAL_PERSIST_SHADOW`） |
 | `ccy_dir_guard` / `router_flip_exempt` | 生成该行的开关取值（`CCY_DIR_GUARD` / `ROUTER_FLIP_EXEMPT`） |

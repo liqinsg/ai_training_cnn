@@ -4673,6 +4673,9 @@ def main():
             "— the direction guard keeps the best of each quote group"
         )
     else:
+        # KEEP_BEST rollback path: keep the legacy whole-group clearing logic
+        # until Stage E validation is complete, so the switch can revert to the
+        # pre-fix behaviour immediately.
         # ─── Conflict Detection: shared quote currency with opposite direction ─────
         # Within this profile's group, if two or more candidates share the same
         # quote currency but have opposite directions (e.g. short AUDUSD + long
