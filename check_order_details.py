@@ -15,14 +15,21 @@ from datetime import datetime, timezone
 # ─── PATH ADJUSTMENT ───
 # sys.path.insert(0, "/home/nie/projects/ai_training_cnn/utils")
 
-from utils.oanda_execution import api, OANDA_ACCOUNT_ID as DEFAULT_ACCOUNT
+from utils.oanda_execution import OANDA_ACCOUNT_ID as DEFAULT_ACCOUNT
+from config_oanda import get_oanda_profile
 from oandapyV20.endpoints.positions import OpenPositions
 from oandapyV20.endpoints.trades import TradeDetails
 from oandapyV20.endpoints.orders import OrderList
 from telegram_message import send_telegram_message
 
 
-def get_position_win_loss_message(account_id: str) -> str:
+def _client_for(account_id: str):
+    """按账号前缀选择 OANDA 环境客户端：001- → live，101- → practice(demo)。"""
+    env = "live" if account_id.startswith("001-") else "practice"
+    return get_oanda_profile(env)["api"]
+
+
+def get_position_win_loss_message(account_id: str, api) -> str:
     """Generate detailed position report for ONE account"""
     resp = api.request(OpenPositions(account_id))
 
@@ -138,7 +145,7 @@ if __name__ == "__main__":
     full_report = []
 
     for acct in account_ids:
-        report = get_position_win_loss_message(acct)
+        report = get_position_win_loss_message(acct, _client_for(acct))
         full_report.append(report)
         print("\n" + report)
         print("\n" + "━" * 120 + "\n")
