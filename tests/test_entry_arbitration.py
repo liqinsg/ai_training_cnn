@@ -74,7 +74,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 BOT = BASE_DIR / "fx_trade_bot_v685.py"
 SRC = BOT.read_text(encoding="utf-8")
 
-_BOT_HELPERS = {"_flip_exec_plan"}
+_BOT_HELPERS = {"_flip_exec_plan", "_merge_direction_map"}
 
 
 def _load_bot_helpers(names, extra_ns=None):
@@ -91,6 +91,7 @@ def _load_bot_helpers(names, extra_ns=None):
 
 _H = _load_bot_helpers(_BOT_HELPERS)
 flip_exec_plan = _H["_flip_exec_plan"]
+merge_direction_map = _H["_merge_direction_map"]
 
 # Signal-persist I/O, loaded in isolation so the dual-leg merge can be exercised.
 _PERSIST = _load_bot_helpers(
@@ -838,6 +839,45 @@ def test_f2_accepts_positionstatus_enum():
     assert post_flip_position_on_book(PositionStatus.OPEN, query_ok=True) is True
     assert post_flip_position_on_book(PositionStatus.ERROR, query_ok=True) is True
     assert post_flip_position_on_book(PositionStatus.NONE, query_ok=True) is False
+
+
+# ── A2: external (non-owned) aggregate position direction fallback ───────────
+
+def test_a2_merge_direction_map_owned_priority_external_fallback_and_missing():
+    external = {"USD_JPY": "long"}
+
+    # 1) Owned trade direction wins over any external value.
+    owned = {"USD_JPY": {"direction": "SELL"}}
+    assert merge_direction_map(owned, external, {"USD_JPY": True}) == {"USD_JPY": "SELL"}
+
+    # 2) Non-owned aggregate position → fall back to the OANDA side.
+    assert merge_direction_map(
+        {"USD_JPY": None}, external, {"USD_JPY": True}
+    ) == {"USD_JPY": "long"}
+
+    # 3) Side missing from both sources → None (legacy "unknown" path preserved).
+    assert merge_direction_map({}, {}, {"EUR_USD": True}) == {"EUR_USD": None}
+
+    # Closed instruments are excluded entirely (no phantom entry).
+    assert merge_direction_map(owned, external, {"USD_JPY": False}) == {}
+
+
+def test_a2_external_side_clears_guard_unknown_set():
+    open_flags = {"USD_JPY": True}
+    owned = {"USD_JPY": None}
+
+    # Before A2: no registered external side → direction None → USD/JPY unknown.
+    _, unknown_before = net_ccy_signs(
+        open_flags, merge_direction_map(owned, {}, open_flags)
+    )
+    assert unknown_before == {"USD", "JPY"}
+
+    # After A2: external side registered → unknown empty, leg contributes +1 long.
+    signs_after, unknown_after = net_ccy_signs(
+        open_flags, merge_direction_map(owned, {"USD_JPY": "long"}, open_flags)
+    )
+    assert unknown_after == set()
+    assert signs_after["USD"] == 1 and signs_after["JPY"] == -1
 
 
 # ── wiring: main() routes the execution path through the shipped seams ───────
