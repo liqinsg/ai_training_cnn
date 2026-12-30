@@ -141,6 +141,18 @@ from utils.structured_logger import StructuredLogger
 
 log = get_logger(__name__)
 
+# ─── P1: 28 对横截面强弱观察层（默认 off；独立于交易主链路，fail-safe） ──────
+# 共享核 currency_strength.strength 的项目侧薄适配；只产出强弱报告 + 影子日志，
+# 不参与任何候选/排序/下单决策。导入失败/未安装共享核 → 自动禁用，行为不变。
+try:
+    from utils import strength_matrix_28 as strength28
+
+    STRENGTH28_AVAILABLE = True
+except Exception as _strength28_err:  # noqa: BLE001
+    strength28 = None
+    STRENGTH28_AVAILABLE = False
+    log.warning(f"[STRENGTH28] import failed (non-fatal): {_strength28_err}")
+
 # ─── BASE SETUP ──────────────────────────────────────────────────────────────
 BASE_DIR = Path(__file__).resolve().parent
 sys.path.extend([str(BASE_DIR), str(BASE_DIR / "utils")])
@@ -3099,6 +3111,17 @@ def main():
     log.info("[STEP 1] Currency Strength Matrix...")
     strength_scores = build_strength_matrix()
     log.info(format_strength_ranking(strength_scores))
+
+    # ── P1 28 对横截面强弱观察层（默认 off；fail-safe，不参与任何决策） ──
+    # 开 STRENGTH_28_ENABLED=1 时落 logs/strength_28_*.jsonl；异常/零数据 → None，
+    # 主链路（候选/排序/下单）行为与关开关时完全一致。
+    if STRENGTH28_AVAILABLE and strength28.enabled():
+        try:
+            _report28 = strength28.safe_compute()
+            if _report28 is not None:
+                log.info("[STRENGTH28]\n" + _report28.ranking_lines())
+        except Exception as _s28_exc:  # noqa: BLE001
+            log.warning(f"[STRENGTH28] cycle skipped (non-fatal): {_s28_exc}")
 
     if USE_TOP_PAIRS_ONLY:
         selected_pairs, _ = build_top_pairs(
