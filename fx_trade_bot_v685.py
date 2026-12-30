@@ -2816,7 +2816,7 @@ def _merge_direction_map(owned_by_oanda, external_by_oanda, open_flags):
         if not is_open:
             continue
         owned_dir = (owned_by_oanda.get(oanda) or {}).get("direction")
-        merged[oanda] = owned_dir or external_by_oanda.get(oanda)
+        merged[oanda] = owned_dir if owned_dir is not None else external_by_oanda.get(oanda)
     return merged
 
 
