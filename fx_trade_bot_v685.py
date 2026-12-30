@@ -2799,6 +2799,27 @@ def _write_persist_shadow(path, rows):
         log.warning(f"⚠️ persist-shadow write failed ({type(e).__name__}): {e}")
 
 
+def _merge_direction_map(owned_by_oanda, external_by_oanda, open_flags):
+    """Per-instrument direction for S3 exposure guard — ownership-aware merge.
+
+    Owned trades are authoritative: their direction wins whenever present. A
+    non-owned aggregate position (opened by another process WITHOUT our
+    clientExtensions) has no owned trade, so it falls back to the side read from
+    OANDA's aggregate position (``external_by_oanda``). When neither source knows
+    the side the value stays ``None``; ``dir_sign`` then returns 0 and the guard
+    conservatively treats that currency as unknown (legacy behaviour).
+
+    Pure / side-effect free. Only instruments flagged open are included.
+    """
+    merged = {}
+    for oanda, is_open in open_flags.items():
+        if not is_open:
+            continue
+        owned_dir = (owned_by_oanda.get(oanda) or {}).get("direction")
+        merged[oanda] = owned_dir or external_by_oanda.get(oanda)
+    return merged
+
+
 # ─── MAIN TRADING FLOW ───────────────────────────────────────────────────────
 def main():
     # Dynamic MAX_OPEN may reassign the concurrency cap below (Profile 2 only).
@@ -3499,6 +3520,10 @@ def main():
 
     # Step 6 — Scan Open Positions (OWNERSHIP-AWARE via OANDA tags)
     open_pos_by_oanda, owned_trade_by_oanda, open_pos_count = {}, {}, 0
+    # Direction of NON-owned aggregate positions (external process / older bot
+    # without our clientExtensions), keyed by OANDA instrument. Used only as a
+    # fallback so the S3 guard reads the real side instead of "unknown".
+    external_dir_by_oanda = {}
     owned_positions_snapshot = []
     log.info(
         f"🔍 Checking open positions (owner_client_ext_id={OWNER_CLIENT_EXT_ID}, tag={OWNER_CLIENT_EXT_TAG})..."
@@ -3567,6 +3592,16 @@ def main():
                     f"existing trade(s) on {oanda_inst}: {trade_summary}"
                 )
                 open_pos_by_oanda[oanda_inst] = True
+                # Register the aggregate side so the S3 guard sees the real
+                # direction instead of treating it as unknown. Read-only; when
+                # the side is missing we fall back to the legacy unknown path.
+                _ext_side = pos.get("side") if isinstance(pos, dict) else None
+                if _ext_side:
+                    external_dir_by_oanda[oanda_inst] = _ext_side
+                    log.info(
+                        f"🧭 external aggregate side registered: "
+                        f"{oanda_inst}={_ext_side}"
+                    )
     json_log.positions_snapshot(owned_positions_snapshot)
 
     # ── TP 平仓检测 → 写冷却（必须在持久化之前，否则本次的 lock 不会落盘）──
@@ -4721,11 +4756,11 @@ def main():
     # 不重复计数, 不被自身币种桶拒绝(B6)。默认两开关皆 0 → 空操作(旧行为)。
     # 现有持仓方向表(oanda -> 方向), 供方向守卫与反手守护检查复用; S3b 反手执行后就地更新,
     # 以便对实际持仓重跑 S3(设计 6.4 约束 3)。
-    _direction_by_oanda = {
-        _o: (owned_trade_by_oanda.get(_o) or {}).get("direction")
-        for _o, _is_open in open_pos_by_oanda.items()
-        if _is_open
-    }
+    # 自有仓方向优先; 外部(非本 bot)聚合仓按 OANDA side 兜底, 消除 S3 守卫的
+    # unknown 误拒(纯函数, 见 _merge_direction_map)。
+    _direction_by_oanda = _merge_direction_map(
+        owned_trade_by_oanda, external_dir_by_oanda, open_pos_by_oanda
+    )
     # [审计 §8] 本轮执行前的持仓快照, 供 net_exposure_after 逐候选反事实计算。
     # 基准必须取"执行前"账本: 若取执行后账本, 本轮新开仓方向未登记(_direction_by_oanda
     # 只写反手), net_ccy_signs 读不到会漏掉本轮其它新开仓, 逐候选再加自身一次得到既不对齐
