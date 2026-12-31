@@ -219,18 +219,18 @@ def test_position_roster_drives_scan_and_exit_cover():
 
 def test_non_executable_dropped_before_convergence():
     src = _src()
-    assert "_drop_non_executable(all_candidates, _EXEC_PAIRS_SET)" in src
+    assert "_drop_non_executable(all_candidates, _exec_roster_set)" in src
     assert '_arb_reason[id(_c)] = "NOT_EXECUTABLE"' in src
     # Removal must sit AFTER the audit snapshot is taken and BEFORE the S2 gate.
     snap = src.index("_arb_candidates = list(all_candidates)")
-    drop = src.index("_drop_non_executable(all_candidates, _EXEC_PAIRS_SET)")
+    drop = src.index("_drop_non_executable(all_candidates, _exec_roster_set)")
     s2 = src.index("# ─── S2 · 最短持续期闸门")
     assert snap < drop < s2
 
 
 def test_exec_pair_marker_guards_flip_flip_pyramid_and_held_scores():
     src = _src()
-    assert "_exec_pair = pair in _EXEC_PAIRS_SET" in src
+    assert "_exec_pair = pair in _exec_roster_set" in src
     # quick-flip / direction-flip / pyramiding are all gated on executability.
     assert src.count("and _exec_pair") >= 3
     # The C1 held-scores snapshot only tracks executable pairs.

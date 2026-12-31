@@ -1404,6 +1404,23 @@ def _select_scan_source(c2_eval_enabled, use_top_pairs_only, c2_exec_full_scan):
     return "full"
 
 
+def _resolve_exec_roster(c2_eval_enabled, c2_exec_full_scan, exec_pairs, top_selected):
+    """[C2 W6] The pairs this run may actually OPEN (order / flip / pyramid / rotate).
+
+    Turning the eval universe ON must not widen the ordering set: while the W4
+    full scan is OFF we re-apply the Top-3×3 restriction over EXEC_PAIRS, so a
+    pair the switch-off run never considered can never reach an order. The full
+    scan (P2 / C2_EXEC_FULL_SCAN) lifts the restriction deliberately; with the
+    eval universe OFF the baseline whitelist roster is returned verbatim.
+    Pure — no globals, so the caller's `top_selected` (built by build_top_pairs)
+    is passed in rather than recomputed here.
+    """
+    if c2_eval_enabled and not c2_exec_full_scan:
+        allowed = set(exec_pairs)
+        return [p for p in top_selected if p in allowed]
+    return list(exec_pairs)
+
+
 # Prob-route DATA-SOURCE switch. Default ON → prob_index reuses the already-loaded
 # mc_cache (which Profile 2 has already W+D-blended) instead of re-reading the raw
 # D JSON, so conv / risk_cap / entry-gate see the SAME fused record as the
@@ -3298,22 +3315,15 @@ def main():
     _scan_source = _select_scan_source(
         C2_EVAL_ENABLED, USE_TOP_PAIRS_ONLY, C2_EXEC_FULL_SCAN
     )
-    if _scan_source == "eval":
-        # C2 W6: evaluation runs over the FULL eval universe (28 pairs). The
-        # executable subset (EXEC_PAIRS) is filtered later — after rank_candidates
-        # — so an evaluate-only pair can never evict an old, executable one.
-        selected_pairs = EVAL_PAIRS[:]
-        log.info(
-            f"🌐 MODE: C2 eval universe active → {len(selected_pairs)} pairs "
-            f"evaluated (executable: {len(EXEC_PAIRS)})"
-        )
-    elif _scan_source == "top":
-        # C2 W2: the 6-currency top-3×3 must keep ranking only the ORIGINAL
-        # currencies — NZD/CAD are evaluation-only anchors and must not displace
-        # the old currencies from strongest/weakest (W4's full scan bypasses
-        # build_top_pairs entirely). Identical to baseline when CCY8 is off.
+    # [C2 W6] Top-3×3 over the ORIGINAL currencies / EXEC_PAIRS. Built whenever
+    # the full scan is OFF: it IS the fetch list for the "top" source, and it is
+    # the *executable* subset for the "eval" source (see _resolve_exec_roster).
+    # C2 W2 keeps ranking only the ORIGINAL currencies — the NZD/CAD anchors are
+    # evaluation-only and must not displace the old strongest/weakest.
+    _top_exec = []
+    if _scan_source in ("top", "eval") and not C2_EXEC_FULL_SCAN:
         _top_scores = {c: s for c, s in strength_scores.items() if c in CURRENCIES}
-        selected_pairs, _ = build_top_pairs(
+        _top_exec, _ = build_top_pairs(
             _top_scores,
             EXEC_PAIRS,
             YAHOO_TO_OANDA,
@@ -3321,6 +3331,25 @@ def main():
             min_gap=TOP_PAIRS_MIN_GAP,
             whitelist=(EXEC_PAIRS if ALLOWED_PAIRS is not None else None),
         )
+    # [C2 W6] The pairs allowed to OPEN this run. Switch OFF → the baseline roster
+    # verbatim; eval ON + full scan OFF → Top-3×3 ∩ EXEC_PAIRS, so an evaluate run
+    # orders the SAME pairs the switch-off run would (no widening from scoring 28).
+    _exec_roster = _resolve_exec_roster(
+        C2_EVAL_ENABLED, C2_EXEC_FULL_SCAN, EXEC_PAIRS, _top_exec
+    )
+    _exec_roster_set = set(_exec_roster)
+
+    if _scan_source == "eval":
+        # C2 W6: evaluation runs over the FULL eval universe (28 pairs) so every
+        # pair is scored + audited. Only the executable subset (above) may order —
+        # an evaluate-only pair can never evict an old, executable one.
+        selected_pairs = EVAL_PAIRS[:]
+        log.info(
+            f"🌐 MODE: C2 eval universe active → {len(selected_pairs)} pairs "
+            f"evaluated (executable: {len(_exec_roster)})"
+        )
+    elif _scan_source == "top":
+        selected_pairs = _top_exec[:]
         if not selected_pairs:
             log.warning("⚠️ No high-gap pairs found — falling back to full scan")
             selected_pairs = EXEC_PAIRS[:]
@@ -3394,19 +3423,19 @@ def main():
         # Need the full eval pool (not just selected) because the whitelist
         # filter happens later, and USD-group majority works better if we see
         # the whole pool.
-        # [OPT-11] baseline pairs outside ALLOWED_PAIRS are skipped in Step 7
-        # anyway; their D-Gate lookup falls back to BOTH via .get(), so don't pay
-        # 500-bar fetches. C2 W6: when the eval universe is active EVERY eval pair
-        # is scored and audited, so all of them must get a REAL gate (not BOTH).
+        # [OPT-11] baseline pairs outside the execution roster are skipped in
+        # Step 7 anyway; their D-Gate lookup falls back to BOTH via .get(), so
+        # don't pay 500-bar fetches. C2 W6: filter on EXEC_PAIRS (NOT the frozen
+        # ALLOWED_PAIRS whitelist) so a C2_EXEC_EXTRA pair still gets a REAL gate
+        # instead of silently defaulting to BOTH — and when the eval universe is
+        # active EVERY eval pair is scored + audited, so all get a real gate.
         if C2_EVAL_ENABLED:
             _dgate_pairs = [p for p in EVAL_PAIRS if YAHOO_TO_OANDA.get(p)]
         else:
             _dgate_pairs = [
                 p
                 for p in EVAL_PAIRS
-                if not (
-                    _opt("DGATE_WHITELIST_ONLY", True) and ALLOWED_PAIRS is not None and p not in ALLOWED_PAIRS
-                )
+                if not (_opt("DGATE_WHITELIST_ONLY", True) and p not in _EXEC_PAIRS_SET)
             ]
         for pair in _dgate_pairs:
             oanda = YAHOO_TO_OANDA.get(pair)
@@ -4051,11 +4080,13 @@ def main():
         )
 
         # ─── C2 W6: executability marker (was the whitelist `continue`) ───────
-        # A pair outside EXEC_PAIRS is scored + audited but must NOT flip /
-        # pyramid / place an order; the candidate is dropped right after
-        # rank_candidates. When the eval universe is OFF the old hard skip is
-        # preserved verbatim → byte-identical baseline behaviour.
-        _exec_pair = pair in _EXEC_PAIRS_SET
+        # A pair outside the run's executable roster is scored + audited but must
+        # NOT flip / pyramid / place an order; the candidate is dropped right
+        # after rank_candidates. The roster is Top-3×3 ∩ EXEC_PAIRS while the eval
+        # universe is on (full scan off), else the baseline EXEC_PAIRS set — so
+        # the switch-OFF path is unchanged and the switch-ON path orders the same
+        # pairs the switch-off run would.
+        _exec_pair = pair in _exec_roster_set
         if not _exec_pair:
             if not C2_EVAL_ENABLED:
                 log.info(f"🔒 {pair}: not in {PROFILE_LABEL} ALLOWED_PAIRS — SKIP")
@@ -4869,7 +4900,7 @@ def main():
     # ordering. Recorded as NOT_EXECUTABLE and removed here — never earlier, so
     # the S1 snapshot stays complete.
     if C2_EVAL_ENABLED:
-        _exec_kept, _exec_dropped = _drop_non_executable(all_candidates, _EXEC_PAIRS_SET)
+        _exec_kept, _exec_dropped = _drop_non_executable(all_candidates, _exec_roster_set)
         for _c in _exec_dropped:
             _arb_reason[id(_c)] = "NOT_EXECUTABLE"
             log.info(
