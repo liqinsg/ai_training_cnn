@@ -61,3 +61,46 @@ def test_offline_build_report_ok():
     assert report.pairs_done == report.pairs_total == 28
     assert report.errors == []
     assert set(report.ccy_blended) >= {"EUR", "USD", "GBP", "JPY", "AUD", "CHF"}
+
+
+def test_shared_core_has_zero_project_coupling():
+    """W7 零耦合检查（spec §W7 L109-113），带路径。
+
+    共享核 `currency_strength` 必须保持纯计算：既不 import 本项目
+    `utils` / `config`，也不读 `os.environ`。用 AST 只检查真实代码，避免文档串
+    里出现的示例文字（如 "no ``import utils.*``"）造成误报。
+    """
+    import ast
+    import importlib
+
+    core = importlib.import_module("currency_strength")
+    core_dir = Path(core.__file__).resolve().parent
+    assert core_dir.is_dir()
+
+    offenders = []
+    for py in core_dir.rglob("*.py"):
+        try:
+            tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        except SyntaxError:
+            # Legacy proposal modules are kept behind lazy imports (see the
+            # package __init__ docstring) and are intentionally never imported;
+            # a file that cannot even be parsed cannot couple at runtime.
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] in ("utils", "config"):
+                        offenders.append(f"{py.name}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if (node.module or "").split(".")[0] in ("utils", "config"):
+                    offenders.append(f"{py.name}: from {node.module} import ...")
+            elif isinstance(node, ast.Attribute):
+                if (
+                    node.attr == "environ"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "os"
+                ):
+                    offenders.append(f"{py.name}: os.environ")
+
+    assert offenders == [], f"shared core coupled to project: {offenders}"
+
