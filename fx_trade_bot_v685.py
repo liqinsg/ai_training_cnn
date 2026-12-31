@@ -2438,6 +2438,10 @@ def calc_weighted_score(
     )
     # [OPT-9] Distinguish "model missing (None)" from "model genuinely returned 0.0".
     # Only None triggers the NEUTRAL abstain; a real 0.0 still votes SELL below.
+    # [C2 W3] Raw-missing flag for the X fallback gate, captured BEFORE the None→0.0
+    # override below. Must NOT be `_xgb_missing`: that is always False when
+    # XGB_MISSING_NEUTRAL is off, which let a missing-model SELL score X=100.
+    _xgb_none = xgb_prob is None
     _xgb_missing = _opt("XGB_MISSING_NEUTRAL", True) and (xgb_prob is None)
     xgb_prob = xgb_prob if xgb_prob is not None else 0.0
     mc_pct_up = mc_pct_up if mc_pct_up is not None else 50.0
@@ -2551,7 +2555,10 @@ def calc_weighted_score(
     _xgb_p_up = xgb_prob or 0.0
     _xgb_aligned = _xgb_p_up if direction == "BUY" else (1.0 - _xgb_p_up)
     X = max(0.0, min(100.0, _xgb_aligned * 100.0))
-    if X == 0.0 or _xgb_missing:
+    # [C2 W3] Gate the fallback on the RAW None only: a genuine X==0.0 (e.g. BUY with
+    # P(up)=0.0, or SELL with P(up)=1.0) keeps its earned score instead of being
+    # rewritten as if the model were missing.
+    if _xgb_none:
         X = max(0.0, min(100.0, S * 0.3 + R * 0.3))
     # M is scored in the direction of the trade, mirroring X: a high P_UP that
     # contradicts a SELL consensus must not still hand the short a full MC score

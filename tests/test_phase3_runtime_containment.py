@@ -606,18 +606,30 @@ def test_p3t13_quick_flip_is_ml_independent(bot):
 # ─── Entry-authorisation boundary (FROZEN — §4.5) ──────────────────────────
 @pytest.mark.parametrize("bot", LIVE_BOTS, ids=lambda p: p.name)
 def test_entry_authorization_is_unchanged_and_unresolved(bot):
-    """ENTRY AUTHORIZATION REMAINS UNCHANGED AND UNRESOLVED.
+    """ENTRY AUTHORIZATION — §4.5 boundary, amended by owner-approved C2 W3.
 
-    The §4.5 approval for changing the entry path was explicitly withheld, so
-    the shipped behaviour is pinned here: ML unavailability still reaches the
-    scoring path with `xgb_prob is None`, and the synthetic X fallback
-    (`X = 0.3S + 0.3R`) still participates in FINAL.  If this test fails, the
-    entry path was changed without the owner's §4.5 approval.
+    The §4.5 approval for changing the entry path was withheld when this file was
+    written, so the shipped behaviour was pinned.  The owner has since approved
+    the C2 "W3" fix for fx_trade_bot_v685.py (docs/C2/C2_DEVELOPMENT_SPEC_v2_20261231.md
+    §3/W3): the synthetic X fallback (X = 0.3S + 0.3R) must still fire when the
+    model is genuinely unavailable (`xgb_prob is None`), but a genuine X == 0.0
+    must no longer be rewritten as if the model were missing.
+
+    fx_trade_bot.py is out of C2 scope and keeps the original gate, so the two
+    bots are asserted separately.  If the v685 assertions fail, the entry path
+    was changed without the owner's approval.
     """
     src = _source(bot)
-    assert "if X == 0.0 or _xgb_missing:" in src
+    # The synthetic X fallback must still exist in both bots.
     assert "X = max(0.0, min(100.0, S * 0.3 + R * 0.3))" in src
     assert '_xgb_missing = _opt("XGB_MISSING_NEUTRAL", True) and (xgb_prob is None)' in src
+    if bot.name == "fx_trade_bot_v685.py":
+        # C2 W3: gate on the raw None, captured before the None→0.0 override.
+        assert "_xgb_none = xgb_prob is None" in src
+        assert "if _xgb_none:" in src
+        assert "if X == 0.0 or _xgb_missing:" not in src
+    else:
+        assert "if X == 0.0 or _xgb_missing:" in src
 
 
 @pytest.mark.parametrize("bot", LIVE_BOTS, ids=lambda p: p.name)
