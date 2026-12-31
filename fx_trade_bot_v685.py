@@ -417,6 +417,11 @@ if _env_rfe_raw is not None and _env_rfe_raw.strip():
     except ValueError:
         pass
 log.info(f"🔀 ROUTER_FLIP_EXEMPT: {'on (flips exempt from cap)' if ROUTER_FLIP_EXEMPT else 'off (legacy: flips share cap)'}")
+# [C1 · 2026-12-31] entry_supply_blocked 指标阈值. 每决策周期统计「高分供给被各闸门
+# 拦下多少」时, 只计入 FINAL >= 此值的候选(口径与 ENTRY_SUPPLY_ATTRIBUTION_20261231 一致).
+# 纯只读观测, 不参与任何下单决策; 实盘/demo 走同一代码路径 → 两条线同时产出,
+# 影子回放(utils/analyze_bucket_gray.py)产出同一指标, 三线可对账. 不设 shadow 开关.
+SUPPLY_BLOCK_MIN_FINAL = 60
 # 冲突收敛 (Stage B · ROUTER_CONFLICT_KEEP_BEST). 1 = 当 CCY_DIR_GUARD 也开启时, 跳过
 # 「整组清空」的旧 quote 冲突逻辑, 改由方向守卫按 FINAL 保留最优者; 0 = 旧整组清空(默认).
 # 可逆: 默认 0 等于旧行为. 见设计文档 6.2/9 Stage B.
@@ -2734,6 +2739,46 @@ def _write_entry_arbitration_audit(path, records):
                 _f.write(json.dumps(_rec, ensure_ascii=False) + "\n")
     except Exception as e:  # observability must never break the run
         log.warning(f"⚠️ entry-arbitration audit write failed ({type(e).__name__}): {e}")
+
+
+def _entry_supply_path(logs_dir, profile_label):
+    """[C1] Supply-blocked metric path: ``logs/entry_supply_blocked_{profile}.jsonl``.
+
+    每决策周期一行: 高分供给(FINAL >= SUPPLY_BLOCK_MIN_FINAL)在 S3 币种桶
+    (CCY_BUCKET) / 方向守卫 (CCY_DIR_CONFLICT) 上被拦下的数量 + 各拒因分布 +
+    币种桶占用快照. demo/live 一视同仁(无环境后缀) → 三条线(实盘/demo/影子)
+    产出同一 schema, 便于对账. 这是 Dola 路线里的「长期跟踪 entry_supply_blocked」落点.
+    """
+    _safe = re.sub(r"[^\w\-]+", "_", str(profile_label).strip().lower()).strip("_")
+    return Path(logs_dir) / f"entry_supply_blocked_{_safe}.jsonl"
+
+
+def _write_entry_supply(path, row):
+    """Append ONE per-cycle supply-blocked row. Best-effort — never raises."""
+    if not row:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as _f:
+            _f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception as e:  # observability must never break the run
+        log.warning(f"⚠️ entry-supply metric write failed ({type(e).__name__}): {e}")
+
+
+# [C1] §8 审计的 reject_reason 绝大多数是稳定 token(CCY_BUCKET / CCY_DIR_CONFLICT /
+# PERSIST_BARS_NOT_MET / QUOTA_EXCEEDED / ORDER_FAILED / STRENGTH_MISSING), 但
+# `_flip_exec_plan` 的 SKIP 原因直接透传了自由文本(如 'owned position already open
+# — duplicate'). 指标按稳定 token 归档, 故把已知自由文本归一(与归因报告
+# ENTRY_SUPPLY_ATTRIBUTION_20261231 的分类一致); 未收录的原样保留. 只作用于 C1 指标,
+# 不改写审计 JSONL 本身(日志里仍保留可读的自由文本).
+_SUPPLY_REASON_ALIAS = {
+    "owned position already open — duplicate": "DUP_OWNED",
+}
+
+
+def _canon_supply_reason(reason):
+    """[C1] Collapse an audit reject_reason to its stable metric token."""
+    return _SUPPLY_REASON_ALIAS.get(reason, reason)
 
 
 def _signal_persist_path(logs_dir, profile_label):
@@ -5519,6 +5564,58 @@ def main():
         _entry_arb_audit_path(LOGS_DIR, PROFILE_LABEL),
         _audit_records,
     )
+
+    # ─── [C1 · 2026-12-31] entry_supply_blocked 指标 (每周期一行, 实盘/demo 同时产出) ──
+    # 口径: 只看 FINAL >= SUPPLY_BLOCK_MIN_FINAL 的「高分供给」在各闸门的去留 —— 直接
+    # 回答「行情好为何少开仓」= 有多少高分候选被 S3 币种桶/方向守卫等拦下. 纯观测,
+    # 不改变任何下单决策; 与影子回放同 schema, 便于实盘/demo/影子三线对账. 无 shadow 开关.
+    _sup_by_reason = {}
+    _sup_n = 0
+    for _r in _audit_records:
+        _fin = _r.get("final")
+        if _fin is None or float(_fin) < SUPPLY_BLOCK_MIN_FINAL:
+            continue
+        _sup_n += 1
+        _key = _canon_supply_reason(_r.get("reject_reason") or "APPROVED")
+        _sup_by_reason[_key] = _sup_by_reason.get(_key, 0) + 1
+    _bucket_occ = {}
+    for _oanda, _is_open in open_pos_by_oanda.items():
+        if not _is_open:
+            continue
+        _parts = str(_oanda).split("_")
+        if len(_parts) < 2:
+            continue
+        for _leg in (_parts[0], _parts[1]):
+            _bucket_occ[_leg] = _bucket_occ.get(_leg, 0) + 1
+    _mpc_cap = int(MAX_PER_CURRENCY or 0)
+    _at_cap = {k: v for k, v in _bucket_occ.items() if _mpc_cap and v >= _mpc_cap}
+    _supply_row = {
+        "ts": _audit_ts,
+        "snapshot_run_id": _run_id,
+        "env": _ENV_SUFFIX,
+        "account_id": OANDA_ACCOUNT_ID,
+        "profile": PROFILE_LABEL,
+        "min_final": SUPPLY_BLOCK_MIN_FINAL,
+        "candidates_ge_min": _sup_n,
+        "by_reason": _sup_by_reason,
+        "blocked_bucket": _sup_by_reason.get("CCY_BUCKET", 0),
+        "blocked_dir_conflict": _sup_by_reason.get("CCY_DIR_CONFLICT", 0),
+        "entered": _sup_by_reason.get("APPROVED", 0),
+        "bucket_occupancy": _bucket_occ,
+        "max_per_currency": _mpc_cap,
+        "buckets_at_cap": _at_cap,
+        "open_pos_count": int(open_pos_count),
+        "max_open": int(MAX_OPEN),
+    }
+    log.info(
+        f"📊 SUPPLY-BLOCKED (FINAL>={SUPPLY_BLOCK_MIN_FINAL}): cand={_sup_n} | "
+        f"CCY_BUCKET={_sup_by_reason.get('CCY_BUCKET', 0)} "
+        f"CCY_DIR_CONFLICT={_sup_by_reason.get('CCY_DIR_CONFLICT', 0)} "
+        f"ENTRY={_sup_by_reason.get('APPROVED', 0)} | "
+        f"bucket(at_cap): "
+        f"{', '.join(f'{k}={v}/{_mpc_cap}' for k, v in sorted(_bucket_occ.items())) or 'none'}"
+    )
+    _write_entry_supply(_entry_supply_path(LOGS_DIR, PROFILE_LABEL), _supply_row)
 
     if trade_lines:
         summary = (
