@@ -3019,11 +3019,17 @@ def main():
         _f, _ = _owned_cached(_o)
         if _f:
             _early_open_count += 1
+            continue
+        # [COUNT-FIX 2026-12-31] 口径统一为「账户全部持仓」: 非本 bot 的外部聚合仓
+        # 也占 MAX_OPEN 名额 (与主扫描 open_pos_count / CCY_BUCKET 同一基准)。
+        _st, _ = get_open_position(api, OANDA_ACCOUNT_ID, _o)
+        if _st == PositionStatus.OPEN:
+            _early_open_count += 1
     _skip_signal_generation = (
         _early_open_count >= MAX_OPEN and not DIRECTION_FLIP_EXIT_ENABLED
     )
     log.info(
-        f"🔍 MAX_OPEN EARLY-GATE: {_early_open_count}/{MAX_OPEN} owned positions "
+        f"🔍 MAX_OPEN EARLY-GATE: {_early_open_count}/{MAX_OPEN} positions (owned+external) "
         f"→ {'SKIP signal generation' if _skip_signal_generation else 'proceed'}"
     )
     if _early_open_count >= MAX_OPEN and DIRECTION_FLIP_EXIT_ENABLED:
@@ -3138,6 +3144,12 @@ def main():
                     f"units={trade['units']} | tradeID={trade['trade_id']} | "
                     f"client_ext={ce}"
                 )
+                continue
+            # [COUNT-FIX 2026-12-31] 口径统一为「账户全部持仓」: 外部聚合仓也占名额。
+            _st, _ = get_open_position(api, OANDA_ACCOUNT_ID, oanda_inst)
+            if _st == PositionStatus.OPEN:
+                open_pos_by_oanda[oanda_inst] = True
+                open_pos_count += 1
         open_list = [o.replace("_", "/") for o, s in open_pos_by_oanda.items() if s]
         log.info(
             f"📊 Open positions (MAX_OPEN EARLY-GATE): {open_pos_count}/{MAX_OPEN} | OPEN: {', '.join(open_list) or 'None'}"
@@ -3660,6 +3672,9 @@ def main():
                     f"existing trade(s) on {oanda_inst}: {trade_summary}"
                 )
                 open_pos_by_oanda[oanda_inst] = True
+                # [COUNT-FIX 2026-12-31] 口径统一为「账户全部持仓」: 外部聚合仓同样
+                # 占 MAX_OPEN 名额 (此前只计入 CCY_BUCKET, 导致 MAX_OPEN 可被静默超限)。
+                open_pos_count += 1
                 # Register the aggregate side so the S3 guard sees the real
                 # direction instead of treating it as unknown. Read-only; when
                 # the side is missing we fall back to the legacy unknown path.
