@@ -1389,6 +1389,21 @@ def _drop_non_executable(candidates, exec_set):
     return kept, dropped
 
 
+def _select_scan_source(c2_eval_enabled, use_top_pairs_only, c2_exec_full_scan):
+    """[C2 W6/W4] Pick the Step-1 candidate/fetch source. Pure — no globals.
+
+    Precedence: the eval universe (C2_EVAL_ENABLED) always wins, because it must
+    be fetched in full so every universe pair is scored + audited. Otherwise the
+    execution roster is scanned either through the Top-3×3 builder ("top") or in
+    full ("full", switch C2_EXEC_FULL_SCAN — the W4 full scan).
+    """
+    if c2_eval_enabled:
+        return "eval"
+    if use_top_pairs_only and not c2_exec_full_scan:
+        return "top"
+    return "full"
+
+
 # Prob-route DATA-SOURCE switch. Default ON → prob_index reuses the already-loaded
 # mc_cache (which Profile 2 has already W+D-blended) instead of re-reading the raw
 # D JSON, so conv / risk_cap / entry-gate see the SAME fused record as the
@@ -2024,8 +2039,16 @@ POSITION_PAIRS = list(dict.fromkeys(list(EVAL_PAIRS) + list(EXEC_PAIRS)))
 # C2 W2: NZD/CAD strength layer (path A) — extends the 6-currency matrix with
 # NZD/CAD anchors, crediting only NZD/CAD so the original 6 stay unchanged.
 C2_CCY8_ENABLED = _c2_flag("C2_CCY8_ENABLED", False)
+# C2 W4: execution-path full scan. OFF keeps the Top-3×3 candidate source
+# (`USE_TOP_PAIRS_ONLY`, hard-wired True in the baseline); ON makes the source
+# every EXEC_PAIRS entry (gap resolved later by MIN_STRENGTH_GAP). Because the
+# old 6-currency strongest-3 ∪ weakest-3 already spans all 6, Top-3×3 excludes
+# nothing for old pairs — the switch only bites once the execution roster
+# carries more than 6 currencies (C2_EXEC_EXTRA / 8-currency matrix).
+C2_EXEC_FULL_SCAN = _c2_flag("C2_EXEC_FULL_SCAN", False)
 log.info(
     f"🧩 C2 SETS: EVAL_ENABLED={C2_EVAL_ENABLED} CCY8_ENABLED={C2_CCY8_ENABLED} "
+    f"FULL_SCAN={C2_EXEC_FULL_SCAN} "
     f"| EXEC={len(EXEC_PAIRS)} EVAL={len(EVAL_PAIRS)} "
     f"POSITION_PROBE={len(POSITION_PAIRS)} | C2_EXEC_EXTRA={_C2_EXEC_EXTRA or '[]'}"
 )
@@ -3272,7 +3295,10 @@ def main():
         except Exception as _s28_exc:  # noqa: BLE001
             log.warning(f"[STRENGTH28] cycle skipped (non-fatal): {_s28_exc}")
 
-    if C2_EVAL_ENABLED:
+    _scan_source = _select_scan_source(
+        C2_EVAL_ENABLED, USE_TOP_PAIRS_ONLY, C2_EXEC_FULL_SCAN
+    )
+    if _scan_source == "eval":
         # C2 W6: evaluation runs over the FULL eval universe (28 pairs). The
         # executable subset (EXEC_PAIRS) is filtered later — after rank_candidates
         # — so an evaluate-only pair can never evict an old, executable one.
@@ -3281,7 +3307,7 @@ def main():
             f"🌐 MODE: C2 eval universe active → {len(selected_pairs)} pairs "
             f"evaluated (executable: {len(EXEC_PAIRS)})"
         )
-    elif USE_TOP_PAIRS_ONLY:
+    elif _scan_source == "top":
         # C2 W2: the 6-currency top-3×3 must keep ranking only the ORIGINAL
         # currencies — NZD/CAD are evaluation-only anchors and must not displace
         # the old currencies from strongest/weakest (W4's full scan bypasses
@@ -3302,8 +3328,12 @@ def main():
             f"🎯 MODE: Top-{TOP_PAIRS_COUNT} strength active → {len(selected_pairs)} candidates"
         )
     else:
+        # C2 W4: full scan over the whole execution roster (bypasses Top-3×3).
         selected_pairs = EXEC_PAIRS[:]
-        log.info(f"📋 MODE: Full scan — {len(selected_pairs)} pairs")
+        log.info(
+            f"📋 MODE: Full scan (C2_EXEC_FULL_SCAN={C2_EXEC_FULL_SCAN}) — "
+            f"{len(selected_pairs)} pairs"
+        )
 
     # Step 2 — Fetch Data
     pair_data = {}
