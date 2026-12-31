@@ -21,7 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -204,6 +204,98 @@ def build_report(records: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# C1 · entry_supply_blocked（高分供给阻塞指标）
+# 数据源：logs/entry_supply_blocked_*.jsonl（bot 每决策周期一行，live/demo 同文件、
+# 用行内 env 区分；无 shadow 开关）。纯只读，坏行跳过，绝不抛异常。
+# ─────────────────────────────────────────────────────────────────────────────
+def load_supply(logs_dir: Path, days: Optional[int]) -> List[Dict[str, Any]]:
+    files = sorted(logs_dir.glob("entry_supply_blocked_*.jsonl"))
+    cutoff = None
+    if days is not None and days > 0:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    rows: List[Dict[str, Any]] = []
+    for fp in files:
+        try:
+            with fp.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue  # 坏行跳过，永不抛
+                    if cutoff is not None:
+                        try:
+                            if datetime.fromisoformat(str(rec.get("ts"))) < cutoff:
+                                continue
+                        except Exception:
+                            pass  # ts 不可解析 → 保守保留
+                    rows.append(rec)
+        except Exception:
+            continue
+    return rows
+
+
+def build_supply_report(rows: List[Dict[str, Any]]) -> str:
+    if not rows:
+        return "（无 entry_supply_blocked 记录：logs/entry_supply_blocked_*.jsonl 为空）"
+
+    total = len(rows)
+    cand = sum(int(r.get("candidates_ge_min") or 0) for r in rows)
+    thresholds = sorted({str(r.get("min_final")) for r in rows})
+
+    by_reason: Counter = Counter()
+    for r in rows:
+        for k, v in (r.get("by_reason") or {}).items():
+            by_reason[str(k)] += int(v or 0)
+
+    cap_rows = [r for r in rows if r.get("buckets_at_cap")]
+    cap_ccy: Counter = Counter()
+    for r in cap_rows:
+        for c in (r.get("buckets_at_cap") or {}):
+            cap_ccy[str(c)] += 1
+
+    agg = defaultdict(lambda: {"cycles": 0, "cand": 0, "bucket": 0, "dir": 0, "entered": 0})
+    for r in rows:
+        key = f"{r.get('profile') or '?'}|{r.get('env') or 'n/a'}"
+        a = agg[key]
+        a["cycles"] += 1
+        a["cand"] += int(r.get("candidates_ge_min") or 0)
+        a["bucket"] += int(r.get("blocked_bucket") or 0)
+        a["dir"] += int(r.get("blocked_dir_conflict") or 0)
+        a["entered"] += int(r.get("entered") or 0)
+
+    lines: List[str] = []
+    lines.append("=" * 72)
+    lines.append("Entry Supply Blocked Report  (C1 · 高分供给被闸门拦下)")
+    lines.append(f"决策周期数: {total} | 高分候选(FINAL>={','.join(thresholds)})合计: {cand}")
+    lines.append("=" * 72)
+
+    lines.append("")
+    lines.append("[S1] 高分候选去留分布（合计，按拒因）")
+    for k, v in by_reason.most_common():
+        lines.append(f"  {k:<24}{v:>7}")
+
+    lines.append("")
+    _pct = 100 * len(cap_rows) / total if total else 0
+    lines.append(f"[S2] 币种桶触顶周期: {len(cap_rows)}/{total} ({_pct:.0f}%)")
+    lines.append("  触顶币种(出现周期数): "
+                 + (", ".join(f"{c}={n}" for c, n in cap_ccy.most_common()) or "（无）"))
+
+    lines.append("")
+    lines.append("[S3] 逐 profile·env")
+    lines.append(f"  {'profile|env':<28}{'cycles':>7}{'cand':>7}{'BUCKET':>8}{'DIR':>6}{'ENTRY':>7}")
+    for key, a in sorted(agg.items()):
+        lines.append(f"  {key:<28}{a['cycles']:>7}{a['cand']:>7}"
+                     f"{a['bucket']:>8}{a['dir']:>6}{a['entered']:>7}")
+
+    lines.append("")
+    lines.append("=" * 72)
+    return "\n".join(lines)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Exit audit report (read-only)")
     ap.add_argument("--logs-dir", default="logs", help="审计 jsonl 所在目录 (默认 logs)")
@@ -215,6 +307,9 @@ def main() -> int:
         logs_dir = Path(__file__).resolve().parent.parent / logs_dir
     records = load_records(logs_dir, args.days)
     print(build_report(records))
+    # [C1 · 2026-12-31] 高分供给阻塞指标的每日汇总。
+    print()
+    print(build_supply_report(load_supply(logs_dir, args.days)))
     return 0
 
 
