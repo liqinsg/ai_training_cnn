@@ -135,7 +135,7 @@ DUP_OWNED=66    ORDER_FAILED=6        QUOTA_EXCEEDED=3     APPROVED=3
    高分供给被「同一个币种腿」反复顶到桶上限。
 2. **`DUP_OWNED=66` 全部在 PF-A**：属外部聚合仓（GEMINIAIBOT 同账户）已占该 pair，
    本机视为「已持有」。**扩宇宙解决不了它**——它需要「外部仓 vs 自有仓」的持续分离。
-3. **方向单一**：窗口内高分供给高度集中在同向 SELL（USD / JPY 腿），
+3. **方向单一**：窗口内高分供给高度集中在同向 SELL（**做多 USD/JPY 腿**，即做空 EUR/GBP/AUD），
    单币种桶瞬间占满，是「宇宙窄 + 方向单一」叠加的结果。
 4. **宇宙口径（重要澄清）**：
    - whitelist 并非全体 8 对：**PF-B = 13 对**（[forex_pairs.json](file:///home/ubuntu/projects/ai_training_cnn/forex_pairs.json) WHITELIST["2"]），
