@@ -1421,6 +1421,40 @@ def _resolve_exec_roster(c2_eval_enabled, c2_exec_full_scan, exec_pairs, top_sel
     return list(exec_pairs)
 
 
+def _owned_position_pairs(
+    position_pairs, open_trades, oanda_to_yahoo, owner_id, owner_tag, owner_tags
+):
+    """[C2 W6] POSITION_PAIRS ∪ {pairs of open trades owned by THIS bot}.
+
+    The probe universe must cover every pair we could be holding — including one
+    that fell out of the eval / exec rosters (e.g. a rolled-back canary) — or its
+    position would get no trailing / time-expiry management. `open_trades` is the
+    account-wide trade list; only trades carrying this bot's ownership metadata
+    (clientExtensions id/tag, or the full tag set) count. Returns
+    (extended_pairs, added_pairs).
+    """
+    known = set(position_pairs)
+    added = []
+    for trade in open_trades or []:
+        ce = trade.get("client_ext") or {}
+        cid = ce.get("id") or trade.get("client_ext_id") or ""
+        ctag = ce.get("tag") or trade.get("client_ext_tag") or ""
+        owned = False
+        if owner_id and cid == owner_id:
+            owned = True
+        elif owner_tag and ctag == owner_tag:
+            owned = True
+        elif owner_tags:
+            owned = set(owner_tags).issubset(set(trade.get("tags") or []))
+        if not owned:
+            continue
+        pair = oanda_to_yahoo.get(trade.get("instrument"))
+        if pair and pair not in known:
+            known.add(pair)
+            added.append(pair)
+    return list(position_pairs) + added, added
+
+
 # Prob-route DATA-SOURCE switch. Default ON → prob_index reuses the already-loaded
 # mc_cache (which Profile 2 has already W+D-blended) instead of re-reading the raw
 # D JSON, so conv / risk_cap / entry-gate see the SAME fused record as the
@@ -2007,6 +2041,9 @@ YAHOO_TO_OANDA = cfg_bot("YAHOO_TO_OANDA", _YAHOO_TO_OANDA_DEFAULT.copy())
 for _sym, _oanda in _YAHOO_TO_OANDA_DEFAULT.items():
     YAHOO_TO_OANDA.setdefault(_sym, _oanda)
 log.info(f"✅ Pair mappings loaded: {len(YAHOO_TO_OANDA)} entries")
+# [C2 W6] Reverse lookup (OANDA instrument → internal pair) so an account-wide
+# open-trade list can be mapped back to POSITION_PAIRS members.
+_OANDA_TO_YAHOO = {v: k for k, v in YAHOO_TO_OANDA.items()}
 
 # ─── PAIR WHITELIST + DISJOINT SAFETY LOCK ───────────────────────────────────
 # Whitelist (Ownership Tag) comes from the unified PROFILE dict. Profiles now
@@ -3013,6 +3050,10 @@ def _merge_direction_map(owned_by_oanda, external_by_oanda, open_flags):
 def main():
     # Dynamic MAX_OPEN may reassign the concurrency cap below (Profile 2 only).
     global MAX_OPEN, MAX_OPEN_POSITIONS, MAX_SIMULTANEOUS_TRADES
+    # [C2 W6] POSITION_PAIRS is derived at import from the rosters; the account's
+    # own bot-owned open positions are grafted on below (a rolled-back canary must
+    # not lose exit management).
+    global POSITION_PAIRS
     # [WHIPSAW-FIX 2026-12-25 · P0-2] Instruments successfully CLOSED this run.
     # A pair closed earlier in THIS run (Step 5 exits) must not be re-opened by a
     # later step of the SAME run (Step 7), whatever the close reason — this is the
@@ -3122,6 +3163,32 @@ def main():
         MAX_OPEN = _dyn_max_open
         MAX_OPEN_POSITIONS = _dyn_max_open
         MAX_SIMULTANEOUS_TRADES = _dyn_max_open
+
+    # ── C2 W6 · POSITION_PAIRS ∪ account's own bot-owned open trades ──────────
+    # The probe universe must include every pair we hold — including one that
+    # fell out of the eval/exec rosters (e.g. a rolled-back canary) — or its
+    # position would get no trailing / time-expiry management. One account-wide
+    # OpenTrades read maps bot-owned instruments back to internal pairs; the
+    # lookup runs BEFORE the early gate / Step 5 / Step 6 so all consumers see
+    # the extended set. Read-only; failure just leaves the import-time rosters.
+    try:
+        _acct_open_trades = list_open_trades(api, OANDA_ACCOUNT_ID)
+    except Exception as _e_ot:  # noqa: BLE001
+        _acct_open_trades = []
+        log.warning(f"⚠️ C2 W6: open-trade lookup failed ({_e_ot!s}) — POSITION_PAIRS unchanged")
+    POSITION_PAIRS, _added_pos_pairs = _owned_position_pairs(
+        POSITION_PAIRS,
+        _acct_open_trades,
+        _OANDA_TO_YAHOO,
+        OWNER_CLIENT_EXT_ID,
+        OWNER_CLIENT_EXT_TAG,
+        OWNER_TAGS,
+    )
+    if _added_pos_pairs:
+        log.info(
+            f"🧩 C2 W6: POSITION_PAIRS += owned open positions {_added_pos_pairs} "
+            f"→ {len(POSITION_PAIRS)} probe pairs"
+        )
 
     # ── MAX_OPEN EARLY-GATE: quick pre-scan of owned positions BEFORE running
     #    Strength Matrix, D-Gate, MC bundle, scoring, or Step-7 candidate eval.
