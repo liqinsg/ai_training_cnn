@@ -3054,6 +3054,9 @@ def main():
     # own bot-owned open positions are grafted on below (a rolled-back canary must
     # not lose exit management).
     global POSITION_PAIRS
+    # [C2 W6] Whole-cycle stopwatch (spec §W6: the extra eval fetch requests land
+    # before ordering, so the full run must report its elapsed time).
+    _run_t0 = time.time()
     # [WHIPSAW-FIX 2026-12-25 · P0-2] Instruments successfully CLOSED this run.
     # A pair closed earlier in THIS run (Step 5 exits) must not be re-opened by a
     # later step of the SAME run (Step 7), whatever the close reason — this is the
@@ -5937,6 +5940,11 @@ def main():
     # ── 持久化 cooldown 状态 ──
     save_cooldown_state(last_closed)
     save_post_exit_lock()
+
+    log.info(
+        f"⏱️ CYCLE TIME: {PROFILE_LABEL} run took {time.time() - _run_t0:.1f}s "
+        f"(eval={len(EVAL_PAIRS)}p exec={len(EXEC_PAIRS)}p)"
+    )
 
 
 if __name__ == "__main__":
