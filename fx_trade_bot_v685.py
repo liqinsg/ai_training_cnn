@@ -1357,6 +1357,38 @@ def _opt_str(name, default):
     return str(cfg_bot(f"OPT_{name}", default))
 
 
+# [C2 §2] actor switches — read the BARE env var name (no OPT_ prefix):
+#   C2_EVAL_ENABLED / C2_CCY8_ENABLED / C2_EXEC_EXTRA / C2_EXEC_FULL_SCAN.
+# Default off / empty = baseline (988d199) behaviour. Process env only, so the
+# demo / live / shadow instances can differ without a second code path.
+def _c2_flag(name, default=False):
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return bool(default)
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _c2_csv(name):
+    raw = os.getenv(name) or ""
+    return [s.strip() for s in raw.split(",") if s.strip()]
+
+
+def _drop_non_executable(candidates, exec_set):
+    """[C2 W6] Split scored candidates into (executable, evaluate-only).
+
+    `candidates` are the 11-tuples built in Step 7; element [2] is the pair.
+    Evaluate-only pairs live in the eval universe but outside EXEC_PAIRS: they
+    are scored + audited (so the C1 snapshot stays complete) yet must NOT enter
+    the persistence gate, conflict convergence, exposure arbitration, rotation
+    or ordering. Returning them separately lets the caller record each as
+    NOT_EXECUTABLE without mutating the execution pool.
+    """
+    kept, dropped = [], []
+    for c in candidates:
+        (kept if c[2] in exec_set else dropped).append(c)
+    return kept, dropped
+
+
 # Prob-route DATA-SOURCE switch. Default ON → prob_index reuses the already-loaded
 # mc_cache (which Profile 2 has already W+D-blended) instead of re-reading the raw
 # D JSON, so conv / risk_cap / entry-gate see the SAME fused record as the
@@ -1905,15 +1937,39 @@ ALL_PAIRS = cfg_bot(
     ],
 )
 # Phase‑1: OANDA native names — identity fallback
+# C2 W1: the fallback mirrors the full EVAL_UNIVERSE (28 pairs) so that a
+# newly-listed pair is still mappable even if config_bot / forex_pairs.json is
+# unavailable. Mapping is additive only — it does NOT widen the execution roster
+# (still driven by ALLOWED_PAIRS / EXEC_PAIRS).
 _YAHOO_TO_OANDA_DEFAULT = {
     "EUR_USD": "EUR_USD",
     "GBP_USD": "GBP_USD",
-    "AUD_USD": "AUD_USD",
-    "USD_CHF": "USD_CHF",
     "USD_JPY": "USD_JPY",
+    "USD_CHF": "USD_CHF",
+    "AUD_USD": "AUD_USD",
+    "EUR_GBP": "EUR_GBP",
     "EUR_JPY": "EUR_JPY",
+    "EUR_AUD": "EUR_AUD",
+    "EUR_CHF": "EUR_CHF",
     "GBP_JPY": "GBP_JPY",
+    "GBP_AUD": "GBP_AUD",
+    "GBP_CHF": "GBP_CHF",
     "AUD_JPY": "AUD_JPY",
+    "AUD_CHF": "AUD_CHF",
+    "CHF_JPY": "CHF_JPY",
+    "NZD_USD": "NZD_USD",
+    "USD_CAD": "USD_CAD",
+    "EUR_CAD": "EUR_CAD",
+    "EUR_NZD": "EUR_NZD",
+    "GBP_CAD": "GBP_CAD",
+    "GBP_NZD": "GBP_NZD",
+    "AUD_CAD": "AUD_CAD",
+    "AUD_NZD": "AUD_NZD",
+    "NZD_JPY": "NZD_JPY",
+    "NZD_CHF": "NZD_CHF",
+    "NZD_CAD": "NZD_CAD",
+    "CAD_JPY": "CAD_JPY",
+    "CAD_CHF": "CAD_CHF",
 }
 YAHOO_TO_OANDA = cfg_bot("YAHOO_TO_OANDA", _YAHOO_TO_OANDA_DEFAULT.copy())
 for _sym, _oanda in _YAHOO_TO_OANDA_DEFAULT.items():
@@ -1944,6 +2000,32 @@ else:
     log.info(
         "ℹ️  No ALLOWED_PAIRS set — full 8-pair pool enabled (no whitelist filter)"
     )
+
+# ─── C2 W6 · EXEC / EVAL / POSITION three-set split ─────────────────────────
+# One code path, three rosters (C2 spec §W6). ALL_PAIRS / WHITELIST stay frozen;
+# these sets only decide WHICH pairs each stage touches.
+#   EXEC_PAIRS     — the only pairs this bot may OPEN: whitelist ∪ C2_EXEC_EXTRA.
+#                    Drives ordering, conflict convergence, exposure arbitration,
+#                    rotation and the volatility-tier dynamic MAX_OPEN.
+#   EVAL_PAIRS     — pairs the bot may EVALUATE (fetch · D-Gate · MC · XGB ·
+#                    score · audit). History-mode lock-in: EQ when switch off.
+#   POSITION_PAIRS — probe universe for the owned-position scan / exit cover /
+#                    MAX_OPEN count: everything we could possibly be holding.
+C2_EVAL_ENABLED = _c2_flag("C2_EVAL_ENABLED", False)
+_C2_EXEC_EXTRA = [p for p in _c2_csv("C2_EXEC_EXTRA") if p in YAHOO_TO_OANDA]
+_EXEC_BASE = ALLOWED_PAIRS if ALLOWED_PAIRS is not None else ALL_PAIRS
+EXEC_PAIRS = list(dict.fromkeys(list(_EXEC_BASE) + _C2_EXEC_EXTRA))
+_EXEC_PAIRS_SET = set(EXEC_PAIRS)
+_C2_EVAL_UNIVERSE = [
+    p for p in cfg_bot("EVAL_UNIVERSE", list(_YAHOO_TO_OANDA_DEFAULT)) if p in YAHOO_TO_OANDA
+]
+EVAL_PAIRS = list(_C2_EVAL_UNIVERSE) if C2_EVAL_ENABLED else list(EXEC_PAIRS)
+POSITION_PAIRS = list(dict.fromkeys(list(EVAL_PAIRS) + list(EXEC_PAIRS)))
+log.info(
+    f"🧩 C2 SETS: EVAL_ENABLED={C2_EVAL_ENABLED} | EXEC={len(EXEC_PAIRS)} "
+    f"EVAL={len(EVAL_PAIRS)} POSITION_PROBE={len(POSITION_PAIRS)} "
+    f"| C2_EXEC_EXTRA={_C2_EXEC_EXTRA or '[]'}"
+)
 
 MC_MAX_AGE_HOURS = cfg_bot("MC_MAX_AGE_HOURS", 24)
 SIMULATIONS = cfg_bot("MC_SIMULATIONS", 5000)
@@ -2987,7 +3069,7 @@ def main():
     #    wide/extreme → base−2 (floor MIN_OPEN=1); narrow/normal/unknown → base (fail-closed).
     if MAX_OPEN_DYNAMIC:
         _pv = portfolio_volatility_tier(
-            [YAHOO_TO_OANDA[p] for p in ALL_PAIRS if YAHOO_TO_OANDA.get(p)]
+            [YAHOO_TO_OANDA[p] for p in EXEC_PAIRS if YAHOO_TO_OANDA.get(p)]
         )
         _dyn_max_open = dynamic_max_open(MAX_OPEN, _pv["tier"])
         log.info(
@@ -3019,7 +3101,7 @@ def main():
         return _early_owned[_inst]
 
     _early_open_count = 0
-    for _p in ALL_PAIRS:
+    for _p in POSITION_PAIRS:
         _o = YAHOO_TO_OANDA.get(_p)
         if not _o:
             continue
@@ -3050,7 +3132,7 @@ def main():
             "⏭️ MAX_OPEN reached — skipping Steps 1-4 (Strength/MC/D-Gate/Scoring)"
         )
         pair_data_minimal = {}
-        for _p in ALL_PAIRS:
+        for _p in POSITION_PAIRS:
             _o = YAHOO_TO_OANDA.get(_p)
             if not _o:
                 continue
@@ -3129,7 +3211,7 @@ def main():
             dyn_mgr.update_all(pair_data_minimal)
 
         # ── Full Step 6 snapshot ──
-        selected_pairs = [p for p in ALL_PAIRS if YAHOO_TO_OANDA.get(p)]
+        selected_pairs = [p for p in POSITION_PAIRS if YAHOO_TO_OANDA.get(p)]
         open_pos_by_oanda = {}
         open_pos_count = 0
         for pair in selected_pairs:
@@ -3187,23 +3269,32 @@ def main():
         except Exception as _s28_exc:  # noqa: BLE001
             log.warning(f"[STRENGTH28] cycle skipped (non-fatal): {_s28_exc}")
 
-    if USE_TOP_PAIRS_ONLY:
+    if C2_EVAL_ENABLED:
+        # C2 W6: evaluation runs over the FULL eval universe (28 pairs). The
+        # executable subset (EXEC_PAIRS) is filtered later — after rank_candidates
+        # — so an evaluate-only pair can never evict an old, executable one.
+        selected_pairs = EVAL_PAIRS[:]
+        log.info(
+            f"🌐 MODE: C2 eval universe active → {len(selected_pairs)} pairs "
+            f"evaluated (executable: {len(EXEC_PAIRS)})"
+        )
+    elif USE_TOP_PAIRS_ONLY:
         selected_pairs, _ = build_top_pairs(
             strength_scores,
-            ALL_PAIRS,
+            EXEC_PAIRS,
             YAHOO_TO_OANDA,
             top_n=TOP_PAIRS_COUNT,
             min_gap=TOP_PAIRS_MIN_GAP,
-            whitelist=ALLOWED_PAIRS,
+            whitelist=(EXEC_PAIRS if ALLOWED_PAIRS is not None else None),
         )
         if not selected_pairs:
             log.warning("⚠️ No high-gap pairs found — falling back to full scan")
-            selected_pairs = ALL_PAIRS[:]
+            selected_pairs = EXEC_PAIRS[:]
         log.info(
             f"🎯 MODE: Top-{TOP_PAIRS_COUNT} strength active → {len(selected_pairs)} candidates"
         )
     else:
-        selected_pairs = ALL_PAIRS[:]
+        selected_pairs = EXEC_PAIRS[:]
         log.info(f"📋 MODE: Full scan — {len(selected_pairs)} pairs")
 
     # Step 2 — Fetch Data
@@ -3257,22 +3348,28 @@ def main():
     D_GATE_DIRECTIONS.clear()
     if not D_GATE_ENABLED:
         log.info("🧭 D-GATE: DISABLED — skipped entirely per profile config")
-        D_GATE_DIRECTIONS.update({inst: D_GATE_BOTH for inst in ALL_PAIRS})
+        D_GATE_DIRECTIONS.update({inst: D_GATE_BOTH for inst in EVAL_PAIRS})
         # SKIP_DGATE = True
     else:
         # SKIP_DGATE = False
         log.info("[STEP 2.5] D-GATE — H1 Direction Locks...")
-        # Need ALL_PAIRS (not just selected) because WhiteList filter happens
-        # later, and USD-group majority works better if we see the whole pool.
-        # [OPT-11] pairs outside ALLOWED_PAIRS are skipped in Step 7 anyway; their
-        # D-Gate lookup falls back to BOTH via .get(), so don't pay 500-bar fetches.
-        _dgate_pairs = [
-            p
-            for p in ALL_PAIRS
-            if not (
-                _opt("DGATE_WHITELIST_ONLY", True) and ALLOWED_PAIRS is not None and p not in ALLOWED_PAIRS
-            )
-        ]
+        # Need the full eval pool (not just selected) because the whitelist
+        # filter happens later, and USD-group majority works better if we see
+        # the whole pool.
+        # [OPT-11] baseline pairs outside ALLOWED_PAIRS are skipped in Step 7
+        # anyway; their D-Gate lookup falls back to BOTH via .get(), so don't pay
+        # 500-bar fetches. C2 W6: when the eval universe is active EVERY eval pair
+        # is scored and audited, so all of them must get a REAL gate (not BOTH).
+        if C2_EVAL_ENABLED:
+            _dgate_pairs = [p for p in EVAL_PAIRS if YAHOO_TO_OANDA.get(p)]
+        else:
+            _dgate_pairs = [
+                p
+                for p in EVAL_PAIRS
+                if not (
+                    _opt("DGATE_WHITELIST_ONLY", True) and ALLOWED_PAIRS is not None and p not in ALLOWED_PAIRS
+                )
+            ]
         for pair in _dgate_pairs:
             oanda = YAHOO_TO_OANDA.get(pair)
             if not oanda:
@@ -3514,7 +3611,7 @@ def main():
     # dropped out of Top-N got NO trailing/time-expiry management in this path
     # (the MAX_OPEN early-gate path already handles this). Add them.
     if _opt("EXIT_COVER_OWNED", True):
-        for _p in ALL_PAIRS:
+        for _p in POSITION_PAIRS:
             if _p in pair_data:
                 continue
             _o = YAHOO_TO_OANDA.get(_p)
@@ -3615,11 +3712,12 @@ def main():
     log.info(
         f"🔍 Checking open positions (owner_client_ext_id={OWNER_CLIENT_EXT_ID}, tag={OWNER_CLIENT_EXT_TAG})..."
     )
-    # [OPT-5] The early gate counts owned positions over ALL_PAIRS, but this scan
-    # only looked at Top-N pairs -> a position on a pair that fell out of Top-N
-    # was invisible here, so open_pos_count < real and MAX_OPEN could be exceeded.
+    # [OPT-5] The early gate counts owned positions over POSITION_PAIRS, but this
+    # scan only looked at Top-N pairs -> a position on a pair that fell out of
+    # Top-N was invisible here, so open_pos_count < real and MAX_OPEN could be
+    # exceeded.
     _owned_scan_pairs = (
-        ALL_PAIRS if _opt("OWNED_SCAN_ALL_PAIRS", True) else selected_pairs
+        POSITION_PAIRS if _opt("OWNED_SCAN_ALL_PAIRS", True) else selected_pairs
     )
     for pair in _owned_scan_pairs:
         oanda_inst = YAHOO_TO_OANDA.get(pair)
@@ -3914,10 +4012,20 @@ def main():
             pair_data[pair]["adx"],
         )
 
-        # ─── Whitelist filter (Ownership Tag) — enforce disjoint pools for multi-account isolation
-        if ALLOWED_PAIRS is not None and pair not in ALLOWED_PAIRS:
-            log.info(f"🔒 {pair}: not in {PROFILE_LABEL} ALLOWED_PAIRS — SKIP")
-            continue
+        # ─── C2 W6: executability marker (was the whitelist `continue`) ───────
+        # A pair outside EXEC_PAIRS is scored + audited but must NOT flip /
+        # pyramid / place an order; the candidate is dropped right after
+        # rank_candidates. When the eval universe is OFF the old hard skip is
+        # preserved verbatim → byte-identical baseline behaviour.
+        _exec_pair = pair in _EXEC_PAIRS_SET
+        if not _exec_pair:
+            if not C2_EVAL_ENABLED:
+                log.info(f"🔒 {pair}: not in {PROFILE_LABEL} ALLOWED_PAIRS — SKIP")
+                continue
+            log.info(
+                f"👁️ {pair}: outside {PROFILE_LABEL} EXEC_PAIRS — evaluate-only "
+                f"(score + audit, no order)"
+            )
 
         # ✅ Cooldown check — file-based, auto-clean expired, show remaining
         if not owned_trade:
@@ -4040,6 +4148,7 @@ def main():
                 _flip_count >= 2
                 and DIRECTION_FLIP_EXIT_ENABLED
                 and not _flip_locked
+                and _exec_pair
             ):
                 _flip_detail = (
                     f"quick-flip: strength_flip={_strength_flip}, "
@@ -4076,7 +4185,9 @@ def main():
         # ── 方案 C1: 采集持仓快照 (在 gap/confluence/PASS 门控之前, 覆盖"信号衰减"弱仓) ──
         # 关键: 已持仓 pair 若 gap 塌陷 (abs(gap)<MIN_STRENGTH_GAP) 会在此后 continue 而不参与评分,
         # 但它们恰恰是最该被换出的弱仓 → 先在门控前落快照 (final 占位 0.0), 评分成功后于下方细化。
-        if owned_trade is not None:
+        # C2 W6: evaluate-only pairs never enter held_scores, so a non-executable
+        # pair can never be rotation-evicted by the C1 pool.
+        if owned_trade is not None and _exec_pair:
             held_scores[oanda] = {
                 "pair": pair,
                 "final": 0.0,  # 未评分前视为最弱; 若成功评分则用真实 FINAL 覆盖
@@ -4234,6 +4345,7 @@ def main():
                 and close_now
                 and _flip_detail is None
                 and not _flip_locked
+                and _exec_pair
             ):
                 # [WHIPSAW-FIX 2026-12-25] Defer the close — only close the owned
                 # position at execution, and only once the reverse is locally
@@ -4259,7 +4371,13 @@ def main():
             # 补仓 size = next_prob_rung_up(current_units) - current_units。
             # 补仓单复用已有持仓的 SL/TP（整仓统一退出），开仓条件已在上方全部通过。
             _pyramid_done = False
-            if PYRAMID_ENABLED and owned_trade is not None and _flip_detail is None:
+            # C2 W6: pyramiding places an order inline → executable pairs only.
+            if (
+                PYRAMID_ENABLED
+                and owned_trade is not None
+                and _flip_detail is None
+                and _exec_pair
+            ):
                 _owned_dir = str(owned_trade.get("direction", "")).upper()
                 _sig_dir = direction.upper()
                 _same_dir = (_owned_dir in ("LONG", "BUY") and _sig_dir == "BUY") or (
@@ -4662,6 +4780,10 @@ def main():
             "score_parts": {
                 "S": w["S"], "R": w["R"], "G": w["G"],
                 "A": w["A"], "X": w["X"], "M": w["M"],
+                # C2 W5 prerequisite: S saturates at 100 so gap cannot be
+                # back-derived afterwards; persist the raw signed gap for the
+                # offline divisor calibration ([S1]~[S3] analysis).
+                "gap_raw": round(float(gap), 4),
             },
         }
 
@@ -4701,6 +4823,27 @@ def main():
     _arb_rank = {id(c): i for i, c in enumerate(all_candidates, 1)}
     _arb_reason = {}
     _s2_info = {}  # (pair, direction) -> {count, would_block, enforced}; populated by S2
+
+    # ─── C2 W6 · drop non-executable candidates BEFORE any convergence ────────
+    # Evaluate-only pairs were scored + ranked above (so they appear in the audit
+    # snapshot with their real FINAL/rank) but must not participate in the
+    # persistence gate, conflict convergence, exposure arbitration, rotation or
+    # ordering. Recorded as NOT_EXECUTABLE and removed here — never earlier, so
+    # the S1 snapshot stays complete.
+    if C2_EVAL_ENABLED:
+        _exec_kept, _exec_dropped = _drop_non_executable(all_candidates, _EXEC_PAIRS_SET)
+        for _c in _exec_dropped:
+            _arb_reason[id(_c)] = "NOT_EXECUTABLE"
+            log.info(
+                f"👁️ {_c[2]}: evaluated but NOT_EXECUTABLE → dropped before "
+                f"arbitration (no order)"
+            )
+        if _exec_dropped:
+            log.info(
+                f"🧹 C2 W6: {len(_exec_dropped)} non-executable candidate(s) "
+                f"removed — {len(_exec_kept)} executable remain"
+            )
+        all_candidates = _exec_kept
 
     # ─── S2 · 最短持续期闸门 (Stage C, 默认关) ────────────────────────────────
     # 设计 §6.6: 同 pair/同方向须连续 MIN_SIGNAL_PERSIST_BARS 个决策周期出现方可开仓;
@@ -5594,6 +5737,10 @@ def main():
     _sup_by_reason = {}
     _sup_n = 0
     for _r in _audit_records:
+        # C2 W6: evaluate-only candidates never competed for a slot — counting
+        # them would pollute [S1] and the §7 branch decision.
+        if _r.get("reject_reason") == "NOT_EXECUTABLE":
+            continue
         _fin = _r.get("final")
         if _fin is None or float(_fin) < SUPPLY_BLOCK_MIN_FINAL:
             continue

@@ -33,15 +33,24 @@ try:
         _FOREX = json.load(f)
     DEFAULT_PAIRS = _FOREX["DEFAULT_PAIRS"]
     WHITELIST = _FOREX["WHITELIST"]
-    YAHOO_TO_OANDA = {p: p for p in DEFAULT_PAIRS}
+    # ─── C2 W1: evaluation universe (28 pairs) ───
+    # Additive only. DEFAULT_PAIRS / WHITELIST / ALL_PAIRS are untouched: the
+    # execution roster still comes from the whitelist. EVAL_UNIVERSE widens the
+    # pair set the bot may *evaluate* (see C2 spec §W1/§W6). The symbol mapping
+    # below is the union so held positions in newly-listed pairs stay mappable.
+    EVAL_UNIVERSE = list(_FOREX.get("EVAL_UNIVERSE", DEFAULT_PAIRS))
+    _MAPPING_PAIRS = list(dict.fromkeys(list(DEFAULT_PAIRS) + list(EVAL_UNIVERSE)))
+    YAHOO_TO_OANDA = {p: p for p in _MAPPING_PAIRS}
     logger.info(
         f"   forex_pairs.json ✅ {len(DEFAULT_PAIRS)} default pairs, "
+        f"{len(EVAL_UNIVERSE)} eval-universe pairs, "
         f"{len(WHITELIST)} whitelist bucket(s)"
     )
 except (OSError, KeyError, ValueError) as err:
     logger.warning(f"⚠️  forex_pairs.json unavailable ({err}) — pair lists empty")
     DEFAULT_PAIRS = []
     WHITELIST = {}
+    EVAL_UNIVERSE = []
     YAHOO_TO_OANDA = {}
 
 VERSION = _FULL["version"]
