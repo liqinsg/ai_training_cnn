@@ -34,6 +34,8 @@ from config import (
 from utils.strategy_config import (
     CURRENCIES,
     STRENGTH_PAIRS,
+    C2_CCY8_CURRENCIES,
+    C2_CCY8_STRENGTH_PAIRS,
     STRENGTH_TIMEFRAMES,
     STRENGTH_FAST_LOOKBACK,
     STRENGTH_SLOW_LOOKBACK,
@@ -191,30 +193,59 @@ def get_pair_momentum(instrument: str, granularity: str) -> Optional[float]:
     return blended
 
 
-def build_strength_matrix() -> Dict[str, float]:
-    scores = {c: 0.0 for c in CURRENCIES}
-    samples = {c: 0 for c in CURRENCIES}
+def build_strength_matrix(c2_ccy8: bool = False) -> Dict[str, float]:
+    """6-currency strength matrix (optionally extended with NZD/CAD).
 
-    for pair in STRENGTH_PAIRS:
+    ``c2_ccy8`` (C2 W2, path A) adds the NZD/CAD anchor pairs but credits ONLY
+    the NZD/CAD leg of each extension pair — the original 6 currencies keep
+    byte-identical samples and scores, so ``c2_ccy8=False`` reproduces the
+    baseline exactly. A no-sample NZD/CAD is dropped from the result so any
+    pair using it falls to ``STRENGTH_MISSING`` instead of a fake 0.0.
+    """
+    ext_set = set(C2_CCY8_CURRENCIES) if c2_ccy8 else set()
+    currencies = list(CURRENCIES) + (list(C2_CCY8_CURRENCIES) if c2_ccy8 else [])
+    ext_pairs = set(C2_CCY8_STRENGTH_PAIRS) if c2_ccy8 else set()
+    pairs = list(STRENGTH_PAIRS) + (list(C2_CCY8_STRENGTH_PAIRS) if c2_ccy8 else [])
+
+    scores = {c: 0.0 for c in currencies}
+    samples = {c: 0 for c in currencies}
+
+    for pair in pairs:
         parts = pair.split("_")
         if len(parts) != 2:
             continue
         base, quote = parts
-        if base not in CURRENCIES or quote not in CURRENCIES:
+        if base not in currencies or quote not in currencies:
             continue
+        # C2 W2: extension pairs credit only the NZD/CAD leg(s); the other leg
+        # (an original currency) must not gain samples or score.
+        _ext_pair = pair in ext_pairs
 
         for granularity, weight in STRENGTH_TIMEFRAMES.items():
             momentum = get_pair_momentum(pair, granularity)
             if momentum is None:
                 continue
-            scores[base] += momentum * weight
-            scores[quote] -= momentum * weight
-            samples[base] += 1
-            samples[quote] += 1
+            if _ext_pair:
+                if base in ext_set:
+                    scores[base] += momentum * weight
+                    samples[base] += 1
+                if quote in ext_set:
+                    scores[quote] -= momentum * weight
+                    samples[quote] += 1
+            else:
+                scores[base] += momentum * weight
+                scores[quote] -= momentum * weight
+                samples[base] += 1
+                samples[quote] += 1
 
-    for c in CURRENCIES:
+    for c in currencies:
         if samples[c] > 0:
             scores[c] /= samples[c]
+
+    if c2_ccy8:
+        for c in C2_CCY8_CURRENCIES:
+            if samples.get(c, 0) == 0:
+                scores.pop(c, None)
 
     return scores
 

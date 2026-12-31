@@ -2021,10 +2021,13 @@ _C2_EVAL_UNIVERSE = [
 ]
 EVAL_PAIRS = list(_C2_EVAL_UNIVERSE) if C2_EVAL_ENABLED else list(EXEC_PAIRS)
 POSITION_PAIRS = list(dict.fromkeys(list(EVAL_PAIRS) + list(EXEC_PAIRS)))
+# C2 W2: NZD/CAD strength layer (path A) — extends the 6-currency matrix with
+# NZD/CAD anchors, crediting only NZD/CAD so the original 6 stay unchanged.
+C2_CCY8_ENABLED = _c2_flag("C2_CCY8_ENABLED", False)
 log.info(
-    f"🧩 C2 SETS: EVAL_ENABLED={C2_EVAL_ENABLED} | EXEC={len(EXEC_PAIRS)} "
-    f"EVAL={len(EVAL_PAIRS)} POSITION_PROBE={len(POSITION_PAIRS)} "
-    f"| C2_EXEC_EXTRA={_C2_EXEC_EXTRA or '[]'}"
+    f"🧩 C2 SETS: EVAL_ENABLED={C2_EVAL_ENABLED} CCY8_ENABLED={C2_CCY8_ENABLED} "
+    f"| EXEC={len(EXEC_PAIRS)} EVAL={len(EVAL_PAIRS)} "
+    f"POSITION_PROBE={len(POSITION_PAIRS)} | C2_EXEC_EXTRA={_C2_EXEC_EXTRA or '[]'}"
 )
 
 MC_MAX_AGE_HOURS = cfg_bot("MC_MAX_AGE_HOURS", 24)
@@ -3255,7 +3258,7 @@ def main():
 
     # Step 1 — Currency Strength + Top-N Filter
     log.info("[STEP 1] Currency Strength Matrix...")
-    strength_scores = build_strength_matrix()
+    strength_scores = build_strength_matrix(c2_ccy8=C2_CCY8_ENABLED)
     log.info(format_strength_ranking(strength_scores))
 
     # ── P1 28 对横截面强弱观察层（默认 off；fail-safe，不参与任何决策） ──
@@ -3279,8 +3282,13 @@ def main():
             f"evaluated (executable: {len(EXEC_PAIRS)})"
         )
     elif USE_TOP_PAIRS_ONLY:
+        # C2 W2: the 6-currency top-3×3 must keep ranking only the ORIGINAL
+        # currencies — NZD/CAD are evaluation-only anchors and must not displace
+        # the old currencies from strongest/weakest (W4's full scan bypasses
+        # build_top_pairs entirely). Identical to baseline when CCY8 is off.
+        _top_scores = {c: s for c, s in strength_scores.items() if c in CURRENCIES}
         selected_pairs, _ = build_top_pairs(
-            strength_scores,
+            _top_scores,
             EXEC_PAIRS,
             YAHOO_TO_OANDA,
             top_n=TOP_PAIRS_COUNT,
