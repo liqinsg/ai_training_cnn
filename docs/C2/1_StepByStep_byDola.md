@@ -74,3 +74,47 @@ Only after all previous phases fully pass review:
 
 # 🎯 First immediate task for `feat/c2‑28pairs`
 > **Start with Phase 1**: write out the complete 28‑pair universe definition and begin auditing / backfilling the missing historical data for NZD / CAD and all the new cross pairs, while continuing to collect the real C1 blocking baseline from main.
+
+---
+
+<!-- ================= REVIEW & COMMENT (append) ================= -->
+
+## 📝 Review & Comment（评审意见 · 2026-12-31 · ai_training_cnn 侧）
+
+> **结论：骨架采用，内容重写。** 本方案的分阶段 gate、每步留书面审计、老 8 对基线常驻可比、feature flag + 灰度，**保留**；以下为**缺陷/缺口**，逐条列出。
+> 落地顺序、修正路线与代码锚点见同目录 [C2_DEVELOPMENT_PLAN_20261231.md](./C2_DEVELOPMENT_PLAN_20261231.md)。
+
+### A. 口径缺陷（第一原则）— "SHADOW ONLY" 用错
+- Phase 1/2/3 标题均标 `(SHADOW ONLY)`，NON‑NEGOTIABLE 又写 `SHADOW first, then DEMO, then LIVE` —— 这是 **shadow-only 思路**，把"激活闸门"误写成"代码藏进影子"。
+- 正确定义：**一份主代码、三线同台**。`shadow`=离线分析、`demo`=运行体感、`live`=一致性与体感（真金白银的体感）。**闸门管的是"激活范围"，不是"代码住在哪"**：C2 可以"demo 先生效、live 暂不放行新对"，但那份代码**就是 live 将来要跑的那一份**，只差一个开关/白名单，**不是另写一份影子原型**。
+- 自相矛盾点：开头 `Core principle` 一句其实**已写对**（`ONE main codebase, THREE equal perspectives`），但 Phase 标题与 NON‑NEGOTIABLE 与之冲突。
+
+### B. 硬前置缺失（照 Phase 1 直接做会踩空）
+- **B1 配对登记表未扩**：Phase 1 只说"把 28 对写进 `forex_pairs.json`" —— **不够**。还须扩 `ALL_PAIRS` + `YAHOO_TO_OANDA`，否则含 NZD/CAD 的符号在 [fx_trade_bot_v685.py L1931](../../fx_trade_bot_v685.py#L1931) `_known = set(YAHOO_TO_OANDA.keys())` 之后被**静默丢弃**。
+- **B2 "13/28 对无法打分"（阻断级）**：强弱引擎 `CURRENCIES` 只有 6 币、**缺 NZD/CAD**（[utils/strategy_config.py L10](../../utils/strategy_config.py#L10)），任何含 NZD/CAD 的对 `gap=None` → **进不了 `calc_weighted_score`**。本方案**完全未提**，却把 Phase 1/2 建立在"28 对都能评估"之上。
+- **B3 候选源被截断**：`build_top_pairs`（[L2274](../../fx_trade_bot_v685.py#L2274)）只产"最强 3 币 × 最弱 3 币"（≤18 对），**永远给不出全 28**；"评估宇宙=28"必须**改候选源**。本方案未提。
+- **B4 `X==0.0` 回退是正确性 bug**：[L2554-L2555](../../fx_trade_bot_v685.py#L2554-L2555) `if X == 0.0 or _xgb_missing:` —— 真实空头概率**恰为 0.0** 时被误判"模型缺失" → 错误回退。应仅按 `_xgb_missing` 门控（一行 + 测试）。本方案未提。
+
+### C. 目标 / 机制缺陷
+- **C1 对比口径错（分母漂移）**：Phase 3 步 3–4"算新 `CCY_BUCKET` 占比、与 Phase‑0 基线比" —— 8→28 后**候选集分母变了**，裸比占比**无意义**。须**固定 pair 子集**做前/后对比。
+- **C2 "扩池 ⇒ 去集中"无机制**：影子回放已证桶上限 3→5 的收益**近乎一次性用完**（3→4 释放 ~99%），因为被放行的供给 **96% 是同向 SELL**。扩池若只增加同向 USD/JPY 腿，**不解决问题、只是在同一宏观押注上加杠杆**。必须把"**方向分散度上升**"设为成功判据，而非开仓数量。
+- **C3 S 顶格饱和未处理**：S 除数 3.5 过小（[L2530](../../fx_trade_bot_v685.py#L2530)）→ 38%+ 样本 S=100，"强候选之间失去分辨率"；须与 `MIN_CONVICTION` / `ROTATION_DELTA` 等**同批**重定标。
+
+### D. 语义 / 工程缺口
+- **D1 OOD 泛化**：XGB 是**单一全局模型、特征无 pair 身份** → 新对**不是**"XGB 的 OOD"，真正的 OOD 在 **S（强弱）/ M（MC）**；且扩池会改变**横截面上下文**，令**老 8 对分数也漂移**，须做 8 对子集的等价性对账。
+- **D2 "评估宇宙 vs 执行权限"未拆分**：白名单应从"谁能被打分"降格为"本轮允许下单的执行闸"（评分资格 ≠ 下单资格）。
+- **D3 未接既有"共享核"**：强弱层应落在 `currency_strength` 共享核，**不要新增第三份实现**，否则与 `global_portfolio_router.py`（28 对定义孤儿、未接线）、`gemini_ai` 再次分叉。
+- **D4 外部聚合仓冲突未纳入**：同账户另一台 `GEMINIAIBOT` 的反向仓造成 `DUP_OWNED` / `CCY_DIR_CONFLICT`（C1 窗口内 `DUP_OWNED=66` 全在 PF-A）。**扩宇宙解决不了它**，须单独处理"外部仓 vs 自有仓"分离。
+- **D5 瓶颈迁移未预期**：放开桶后，主瓶颈可能**转移**到 `PERSIST_BARS_NOT_MET` / `DUP_OWNED` / `CCY_DIR_CONFLICT`（观测分支③）——须纳入监控。
+
+### 总评
+| 维度 | 判定 |
+|---|---|
+| 分阶段 gate 骨架 | ✅ 采用 |
+| 每步留审计 / 老 8 对基线常驻 / 灰度 | ✅ 采用 |
+| "SHADOW ONLY" 口径 | ❌ 改为"一份主代码·三线同台"（A） |
+| Phase 1 起手内容 | ❌ 缺 4 项硬前置（B） |
+| 成功判据 / 机制 | ❌ 需重定义（C） |
+| 语义 / 工程接续 | ❌ 需补齐（D） |
+
+> 修正后的完整路线见 [C2_DEVELOPMENT_PLAN_20261231.md](./C2_DEVELOPMENT_PLAN_20261231.md)（§2 纪律 / §4 硬前置 / §5 P0–P6 / §6 成功判据）。
