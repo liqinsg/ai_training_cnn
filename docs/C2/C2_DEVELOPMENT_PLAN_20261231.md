@@ -1,0 +1,200 @@
+# C2 开发计划 · 交易宇宙 8→28（分支 `feat/c2-28pairs`）
+
+- **日期**：2026-12-31
+- **分支**：`feat/c2-28pairs`（从 `v2026d29 @ 988d199` 切出，已 push 远端）
+- **性质**：**开发计划 / 新 session 交接文档**。本文不改任何代码 / 参数 / cron / 配置。
+- **适用**：本 session 已过长；**C2 开发在新 session 进行，从本文 §9 起步**。
+- **关联归档**（详见 §10）：
+  - [28PAIR_COMPOSITE_SCORING_AUDIT_20261230.md](../entry_arbitration/28PAIR_COMPOSITE_SCORING_AUDIT_20261230.md) §9.4（真实工程硬前置）
+  - [ENTRY_SUPPLY_ATTRIBUTION_20261231.md](../entry_arbitration/ENTRY_SUPPLY_ATTRIBUTION_20261231.md)（供给侧归因）
+  - [BUCKET_GRAY_SHADOW_T1_T2_20261231.md](../entry_arbitration/BUCKET_GRAY_SHADOW_T1_T2_20261231.md)（桶灰度影子回放）
+  - [C1_ENTRY_SUPPLY_BLOCKED_20261231.md](../entry_arbitration/C1_ENTRY_SUPPLY_BLOCKED_20261231.md)（C1 指标实施）
+  - [STRENGTH28_PORTING_PLAN_20261230.md](../STRENGTH28_PORTING_PLAN_20261230.md)（强弱层移植方案）
+  - [STRENGTH28_SHARED_CORE_PLAN_20261230.md](../STRENGTH28_SHARED_CORE_PLAN_20261230.md)（共享核方案）
+
+---
+
+## 0. TL;DR
+
+1. **Dola 的 Phase 0–6 路线骨架是合理的**（分阶段放开、每步留审计、老 8 对基线常驻），**作为"激活闸门"采用**。
+2. **但它有两处必须纠正**：
+   - **(a) 口径错**：通篇 "SHADOW ONLY / SHADOW first" 是 **shadow-only 思路**，与既定纪律冲突。正确的是 **一份主代码、三线同台**（见 §2）。闸门管的是**激活范围**，不是**代码住在哪**。
+   - **(b) 视野窄**：它把 C2 当成"列 28 对 + 补数据 + 跑回测"的普通扩品种，**漏掉了本项目已审计定死的 6 项硬前置**（§4）——尤其"**13/28 对当前连打分都进不去**"这个阻断级事实，以及"候选源被截断到 ≤18 对"这个结构性坑。
+3. **真正的杠杆不是"对数变多"，而是"方向变散"**：影子已证明把桶上限 3→5 收益近乎一次性用完（3→4 释放 ~99%），因为被放行的供给 **96% 是同向 SELL**。扩宇宙若只增加同向 USD/JPY 腿，**不解决问题**。成功判据必须是**新增放行的方向分散度**，而非开仓数量。
+4. **C2 与 C1 观测期解耦但不脱钩**：C2 是否立项、先做"阶梯 1（精细化配额）"还是直接扩宇宙，由 C1 连续 2–3 个交易日的实盘阻塞画像（分支 ①②③）决定（见 §7）。
+
+---
+
+## 1. 目标与非目标
+
+**目标**
+- 把**评估宇宙**从当前 8/13 对扩到 **28 对（真实新增 NZD / CAD 及全部交叉盘）**，缓解 `CCY_BUCKET` 单币种桶瓶颈（C1 测得占高分供给 **79%**）。
+- 全程遵守 **一份主代码、三线同台**；不改动老 8 对的行为等价性（在 8 对子集上与被冻结基线逐字段一致）。
+
+**非目标**
+- 不在本阶段追求"多开仓"；不以"成交笔数上升"为成功。
+- 不改动交易语义之外的东西（不重构无关模块、不动 exit/SL/TP）。
+- 不新增第二份 28 对定义 / 第二套强弱实现（与 `global_portfolio_router.py` 孤儿、`currency_strength` 共享核的关系见 §4-⑦、§8）。
+
+---
+
+## 2. 三线同台纪律（纠正 Dola 的 "SHADOW ONLY"）
+
+> 这是**第一原则**，先于任何工程步骤。
+
+| 线 | 角色 | 回答什么 |
+|---|---|---|
+| **shadow** | **离线分析** | 同一份代码的**离线回放**：回测、分数分布、MC、对账 |
+| **demo** | **运行体感** | 实时行情 + 券商 API + 虚拟资金，看"实际跑起来什么样" |
+| **live** | **一致性与体感** | ① 校验与 demo **是否一致**；② 真金白银才有"心动的感觉"，demo 看久了眼睛花、没体感 |
+
+**铁律**
+- **同一段主代码**被三线调用，**不加 `shadow` 开关**（C1 已如此落地，见 [C1 报告](../entry_arbitration/C1_ENTRY_SUPPLY_BLOCKED_20261231.md) §3.1）。
+- **"只读" ≠ "shadow-only"**：只读描述"读写什么"（不发单/不改决策），三线描述"跑在哪"。
+- **"三线" ≠ "会下单"**：影子只做离线分析，不产生订单；风控由**配置 / 闸门**表达，**不靠"把工程关进影子"来躲避**。
+- **闸门管激活范围、不管代码归属**：C2 可以用"先在 demo 生效、live 暂不放行新对"的闸门，但那份代码**必须就是 live 将来要跑的那份**，只差一个开关/白名单，而非另写一份影子原型。
+
+---
+
+## 3. 对 Dola Phase 0–6 的评审
+
+### 3.1 保留（合理）
+- **分阶段 gate + 每步留书面审计**（Phase 0–6 的骨架）。
+- **老 8 对基线常驻可比**（Phase 0 步 1、Phase 5 步 3）。
+- **feature flag + 灰度放行**（Phase 4 步 1、Phase 6 步 1）。
+- **Phase 5 = 与基线只读并行、不下新单**——这正是"三线同台"的 live 一致性用法，方向对。
+
+### 3.2 视野缺口（必须补/改）
+
+| # | Dola 的写法 | 缺口 | 依据 |
+|---|---|---|---|
+| A | 通篇 "SHADOW ONLY" | 违反三线同台纪律；把"闸门"误写成"代码藏进影子" | §2 |
+| B | Phase 1 "把 28 对写进 `forex_pairs.json`" 即算定义宇宙 | **不够**：还须扩 `ALL_PAIRS` + `YAHOO_TO_OANDA`，否则含 NZD/CAD 的符号被**静默丢弃** | [审计 §9.3①](../entry_arbitration/28PAIR_COMPOSITE_SCORING_AUDIT_20261230.md) |
+| C | 未提"13/28 对无法打分" | 阻断级：强弱引擎只覆盖 6 币，**缺 NZD/CAD**，`gap=None` 进不了评分 | [审计 §2.3](../entry_arbitration/28PAIR_COMPOSITE_SCORING_AUDIT_20261230.md) |
+| D | Phase 2 "FCV2 OOD 评估" 泛化 | 需说清：**XGB 是单一全局模型、无 pair 特征**（新对非"模型 OOD"）；真正的 OOD 在 **S（强弱）与 M（MC）**；且扩池会**改变老 8 对的横截面上下文** | [审计 §2.2/§3.5/§3.6](../entry_arbitration/28PAIR_COMPOSITE_SCORING_AUDIT_20261230.md) |
+| E | Phase 3 "算新 CCY_BUCKET 占比，与 Phase-0 基线比" | **分母口径错**：8→28 后候选集变了，原始占比不可直接比；须固定 pair 子集对比（见 §6） | 本文 §6 |
+| F | 默认"扩宇宙 ⇒ 去 USD/JPY 集中" | **无机制**：扩池若不带来反向/中性高分候选，桶照样满；影子已证缺点 | [桶灰度 §四](../entry_arbitration/BUCKET_GRAY_SHADOW_T1_T2_20261231.md) |
+| G | 未提候选源截断 | `build_top_pairs` 只产"最强 3 币 × 最弱 3 币"（≤18 对），**永远给不出全 28**；"评估宇宙=28"必须改候选源 | [审计 §9.3②](../entry_arbitration/28PAIR_COMPOSITE_SCORING_AUDIT_20261230.md) |
+| H | 未提 `X==0.0` 回退 bug | 真实空头概率恰为 0.0 时被误判"模型缺失"→错误回退；**正确性缺陷，一行修** | [审计 §9.3③](../entry_arbitration/28PAIR_COMPOSITE_SCORING_AUDIT_20261230.md) |
+| I | 未提 S 顶格饱和 / 阈值重定标 | S 除数 3.5 过小 → 38%+ 样本 S=100，"强候选间失去分辨率"；须与 `MIN_CONVICTION` 等**同批**重定标 | [审计 §3.1/§9.4⑤](../entry_arbitration/28PAIR_COMPOSITE_SCORING_AUDIT_20261230.md) |
+| J | 未提"评估宇宙 vs 执行权限"语义拆分 | 白名单应从"谁能被打分"降格为"本轮允许下单的执行闸"，两件事分开 | [审计 §9.2/§9.4⑥](../entry_arbitration/28PAIR_COMPOSITE_SCORING_AUDIT_20261230.md) |
+| K | 未提既有"共享核"工程 | 强弱层应落在 `currency_strength` 共享核上（in-progress），**不要新增第三份实现** | [共享核方案](../STRENGTH28_SHARED_CORE_PLAN_20261230.md) |
+
+**结论**：**Dola 的"阶梯"留下，Dola 的"内容"按 §4/§5 重写。**
+
+---
+
+## 4. 真实工程硬前置（代码锚点已核验，行号以当前工作树为准）
+
+> 来源：[审计 §9.4](../entry_arbitration/28PAIR_COMPOSITE_SCORING_AUDIT_20261230.md)，本文复核并补 ⑦。
+
+| 步 | 内容 | 代码锚点 | 性质 |
+|---|---|---|---|
+| ① | **扩配对登记表** 8→28：`forex_pairs.json{DEFAULT_PAIRS,WHITELIST}` + `ALL_PAIRS` + `YAHOO_TO_OANDA` | [fx_trade_bot_v685.py L1894](../../fx_trade_bot_v685.py#L1894) / [L1908](../../fx_trade_bot_v685.py#L1908) / [L1931](../../fx_trade_bot_v685.py#L1931)；[forex_pairs.json](../../forex_pairs.json) | **硬前置**（否则 L1931 之后不认识的符号被**静默丢弃**） |
+| ② | **补 NZD/CAD 强弱层**：`CURRENCIES` 6→8 + `STRENGTH_PAIRS` 扩锚对；**或**移植 28 对强弱引擎 | [utils/strategy_config.py L10](../../utils/strategy_config.py#L10) / [L13](../../utils/strategy_config.py#L13) | 阻断级（否则 13/28 对 `gap=None`） |
+| ③ | **修 `X==0.0` 回退门控**（仅按 `_xgb_missing`） | [fx_trade_bot_v685.py L2554-L2555](../../fx_trade_bot_v685.py#L2554-L2555) | 正确性，一行 + 测试 |
+| ④ | **候选源改全 universe**（弃"最强 3×最弱 3"） | [build_top_pairs L2274](../../fx_trade_bot_v685.py#L2274) | 结构性 |
+| ⑤ | **S 除数 + 阈值联合重定标**（除数 3.5 → 不顶格量级；`MIN_CONVICTION`/`ROTATION_DELTA` 联动） | [S 计算 L2530](../../fx_trade_bot_v685.py#L2530)；[calc_weighted_score L2423](../../fx_trade_bot_v685.py#L2423) | 校准（**同批，勿拆**） |
+| ⑥ | **语义拆分**：评估宇宙=28 全量写审计；白名单=执行权限闸 | [config_bot.py](../../config_bot.py) `ALL_PAIRS` | 架构 |
+| ⑦ | **强弱层落在共享核** `currency_strength`（两 bot 同一份实现），`ai_training_cnn` 侧用薄适配 + 开关 | [共享核方案 §7](../STRENGTH28_SHARED_CORE_PLAN_20261230.md) | 架构（防第三份实现漂移） |
+
+**OOD 的真实含义（纠偏 D）**
+- XGB 是**单一全局模型**、特征里**无货币对身份** → 新对不是"XGB 的 OOD"，而是"S/M 的 OOD"。
+- 真正的风险是**扩池改变横截面上下文**，使**老 8 对的分数分布也偏移** → 必须用"固定 8 对子集"做等价性对账（§6）。
+- `M` 内含 regime 乘子（震荡 ×0.7）→ 跨对比较宜用 `M_RAW`。
+
+---
+
+## 5. 修正后的分阶段路线（P0–P6）
+
+> 每阶段：**产出物 / 验收 / 回滚**。全程一份主代码。
+
+| 阶段 | 内容 | 产出物 | 验收 | 回滚 |
+|---|---|---|---|---|
+| **P0 基线锁定 + 观测接口** | 冻结 `988d199` 为金字基线；等 C1 连续 2–3 交易日画像；读分支判据（§7） | 基线 tag + C1 `[S1]~[S3]` 报告 | `[S2]` 桶触顶占比、`[S1]` 拒因分布已出 | — |
+| **P1 登记表 + 强弱层 + 候选源** | 做 §4①②④⑦；新对进**评估**但不放行执行 | 28 对可打分、`build_top_pairs` 输出全宇宙 | 28 对 `gap != None`；老 8 对候选不变 | 关开关 / 恢复白名单 |
+| **P2 打分重定标** | 做 §4③⑤（X 修复 + S 除数与阈值同批） | 校准报告 + 老 8 对分数分布对比 | 老 8 对排名/阈值语义不损坏 | 同批回滚（保留 tag） |
+| **P3 shadow 离线分析** | **用同一份代码**离线回放 28 对：分数分布、coverage、`M_RAW`、`alignment` | OOD / 分布报告 + 影子 MC bundle | 新对分数分布合理、无 look-ahead | 删回放产物 |
+| **P4 demo 运行** | 在 demo 账户实时跑 28 对（虚拟资金） | 多日 demo 前向对账 | `entry_supply_blocked`（28 对口径）与 P3 一致；无运行时边缘（缺元数据/限速/点差） | 关开关 |
+| **P5 live 一致性对账** | 与金字基线**只读并行**：信号分、候选表、桶计算、C1 指标 | 一致性审计报告 | **在 8 对子集上与基线逐字段一致**；**不下任何新单** | 停并行 |
+| **P6 灰度放行新对** | 先放一小撮新对（canary），持续监控 | 灰度观察报告 | 分散度上升、回撤可控 | 移除新对 |
+
+**顺序要点**：P1 的①②④ 是硬前置，**必须最先**；P2 的③⑤**同批**；P3→P4→P5 是"激活闸门"递进，但**不是**"代码逐线重建"。
+
+---
+
+## 6. 成功判据 & 对比口径（纠偏 E/F）
+
+**核心纠偏：分母不一样，不能裸比占比。**
+- 8→28 后候选集规模变了，`CCY_BUCKET 占比` 的**分母也变了**。裸比 79% a→b 无意义。
+- **正确做法**：所有对比**固定 pair 子集**——在老 8 对子集上验证"行为等价 / 分数不漂移"；在**全 28 对**上度量"新增放行"的增量。
+
+**成功判据（必须同时满足）**
+1. **老 8 对等价性**：与基线在 8 对子集上**逐字段一致**（信号分、候选、桶计算）。
+2. **方向分散度上升**：新增放行的高分候选里，**反向/中性腿占比显著 > 现状的 96% SELL**。
+3. **桶触顶缓解**：`[S2] buckets_at_cap` 的 USD/JPY 触顶周期占比下降。
+4. **不触发瓶颈迁移**：监控 `PERSIST_BARS_NOT_MET` / `DUP_OWNED` / `CCY_DIR_CONFLICT` 是否**升为新主力**（见 §7 分支③）。
+
+> 判据 2 是关键：**扩池只增同向 USD/JPY 腿 = 在同一宏观押注上加杠杆，不算成功。**
+
+---
+
+## 7. 与 C1 观测期的接口（决定 C2 立项形态）
+
+C1 连续 2–3 交易日画像出来后，按分支落地方案（Owner 已定义）：
+
+| 分支 | 观测判据 | 对 C2 的含义 |
+|---|---|---|
+| **① BUCKET 大幅下降** | `[S1]` 里 `CCY_BUCKET` 占比回落、`[S2]` USD/JPY 不再持续顶满 | **暂缓 C2**；先并 B1 计数保险丝，转常态监控，精力投向 signal persistence / exit / regime |
+| **② BUCKET 仍 ≥70%** | 现状持续 | **先试阶梯 1（精细化币种配额）**，再视情立项 C2（本文档） |
+| **③ PERSIST/DUP/DIR 上位** | BUCKET 降、瓶颈转移到持续度/重复/同向冲突 | 重新校准 `PERSIST_BARS_NOT_MET`、审视强/弱冲突、评估 scale-out |
+
+**接口**：C1 的 `[S1]~[S3]`（`utils/analyze_exit_audit.py`，已入每日审计）就是分支判读的现成读点，无需新工具。
+
+---
+
+## 8. 风险清单
+
+| 风险 | 说明 | 缓解 |
+|---|---|---|
+| **同向集中** | 被放行供给 96% 做空 USD/JPY；扩池若不引反向腿，只是加杠杆 | 成功判据 2（方向分散度）硬性要求 |
+| **外部聚合仓冲突** | 同账户另一台 `GEMINIAIBOT` 持有反向仓 → `DUP_OWNED`(66 全在 PF-A) / `CCY_DIR_CONFLICT` | 扩宇宙**解决不了**；需"外部仓 vs 自有仓"持续分离 |
+| **数据可得性** | NZD/CAD 无历史样本；`mc_data.yml` 缺 `CHFJPY`（27 对） | 先补数据 + 对齐 28；OOD 阶段只能"结构推断" |
+| **分数分布偏移** | 扩池改变横截面上下文 → 老 8 对分数也变 | P5 用 8 对子集做逐字段等价性对账 |
+| **流动性/点差** | 低流动性交叉盘点差/滑点更大 | P4 运行时审计新对点差/滑点 |
+| **两份 28 对定义漂移** | `global_portfolio_router.py` 的 `UNIVERSE`(28) 是**孤儿未接线**；移植方案是另一条路 | 单一事实来源：要么接线复用，要么收敛删除；**禁止第三份** |
+| **共享核分叉** | 强弱层若各写一份会再次漂移 | 走 `currency_strength` 共享核（§4⑦） |
+| **纪律风险** | 无 `shadow` 开关的前提下，误把"三线"当"三条代码" | 本文 §2 为最高约束 |
+
+---
+
+## 9. 首选立即任务（新 session 起点）
+
+> 用户已在新分支 `feat/c2-28pairs`；`docs/C2/` 已建。
+
+1. **不要一上手就改代码**——先确认 C1 观测期是否已够 2–3 交易日，读 `[S1]/[S2]` **落分支判据（§7）**：
+   - 若落**分支①** → **C2 暂缓**，转常态化监控；
+   - 若落**分支②/③** → 继续。
+2. 若继续：**从 P1 的硬前置 ①② 开始**——扩**配对登记表**（`forex_pairs.json` + `ALL_PAIRS` + `YAHOO_TO_OANDA` 8→28）与**强弱层 NZD/CAD**（`CURRENCIES`/`STRENGTH_PAIRS` 或移植共享核）。**这两步不做，后面全被静默丢弃/无法打分。**
+3. **每一步独立 feature flag + 独立可回滚**；老 8 对基线**始终可比**。
+4. 每阶段产出**书面审计**（沿用本项目 `docs/` 命名 `TOPIC_YYYYMMDD.md` 风格）。
+
+---
+
+## 10. 归档引用（一览）
+
+| 文档 | 用途 |
+|---|---|
+| [28PAIR_COMPOSITE_SCORING_AUDIT_20261230.md](../entry_arbitration/28PAIR_COMPOSITE_SCORING_AUDIT_20261230.md) | **C2 工程真相**：13/28 无法打分、S 顶格、X 回退、候选源截断、§9.4 落地顺序 |
+| [STRENGTH28_PORTING_PLAN_20261230.md](../STRENGTH28_PORTING_PLAN_20261230.md) | 强弱层移植（路径 A 观察层 / 路径 B 执行层） |
+| [STRENGTH28_SHARED_CORE_PLAN_20261230.md](../STRENGTH28_SHARED_CORE_PLAN_20261230.md) | `currency_strength` 共享核（防两份实现漂移） |
+| [ENTRY_SUPPLY_ATTRIBUTION_20261231.md](../entry_arbitration/ENTRY_SUPPLY_ATTRIBUTION_20261231.md) | 供给侧归因：主瓶颈=CCY_BUCKET、方向单一 |
+| [BUCKET_GRAY_SHADOW_T1_T2_20261231.md](../entry_arbitration/BUCKET_GRAY_SHADOW_T1_T2_20261231.md) | 桶灰度影子回放：3→4 断崖、4→5 白给、96% SELL |
+| [C1_ENTRY_SUPPLY_BLOCKED_20261231.md](../entry_arbitration/C1_ENTRY_SUPPLY_BLOCKED_20261231.md) | C1 指标 schema + 三线落地 + 首批数据 |
+
+---
+
+## 11. 只读声明
+
+- 本文为**开发计划产出**：未修改 `fx_trade_bot_v685.py`、`config*`、`run.env`、`forex_pairs.json`、`mc_data.yml`、cron 或任何参数。
+- 代码锚点（已核验，行号以当前工作树为准）：[fx_trade_bot_v685.py L1894/L1908/L1931/L2274/L2423/L2530/L2554](../../fx_trade_bot_v685.py)、[utils/strategy_config.py L10/L13](../../utils/strategy_config.py)、[global_portfolio_router.py L68/L78](../../global_portfolio_router.py)、[forex_pairs.json](../../forex_pairs.json)。
