@@ -18,11 +18,17 @@ Fix:
         SELL + 0.0 → X = 100   (genuine; unchanged)
         None       → fallback  (model unavailable, switch on or off)
 
+The behavioural cases below drive the SHIPPED function (imported from the real
+module), not a copy of its expressions — so they fail if the shipped X logic
+drifts.  Consensus is switched off for the call so the direction resolves from
+the sign of `gap`, letting us reach the X computation with a fixed direction.
+
 No network, no OANDA calls, no orders.
 
 Run:  python -m pytest tests/test_xgb_fallback_gate_w3.py -q
 """
 
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -33,6 +39,12 @@ BOT = BASE_DIR / "fx_trade_bot_v685.py"
 
 OVERRIDE = "xgb_prob = xgb_prob if xgb_prob is not None else 0.0"
 FALLBACK_EXPR = "X = max(0.0, min(100.0, S * 0.3 + R * 0.3))"
+
+# gap = ±3.5 → S = 100.0 ; rsi_val = 100 → R = 100.0 ; so the synthetic
+# fallback is exactly (100*0.3 + 100*0.3) = 60.0.
+GAP = 3.5
+RSI = 100.0
+FALLBACK = 60.0
 
 
 def _src():
@@ -59,63 +71,77 @@ def test_synthetic_fallback_is_preserved():
     assert FALLBACK_EXPR in _src(), "the synthetic X fallback was removed"
 
 
-# ── behavioural replica of the shipped expressions ──────────────────────────
-def _x_raw(xgb_prob, direction):
-    """`_xgb_p_up`/`_xgb_aligned`/`X =` from the shipped code (None already→0.0)."""
-    p_up = xgb_prob or 0.0
-    aligned = p_up if direction == "BUY" else (1.0 - p_up)
-    return max(0.0, min(100.0, aligned * 100.0))
+# ── behavioural coverage: drive the real calc_weighted_score ────────────────
+@pytest.fixture(scope="module")
+def bot():
+    """Import the shipped module once and hand it to the behavioural tests.
+
+    The bot parses argv at import time (unguarded `parse_args()`), so pytest's
+    own arguments are hidden while the module is executed.
+    """
+    spec = importlib.util.spec_from_file_location("fx_trade_bot_v685_w3", BOT)
+    module = importlib.util.module_from_spec(spec)
+    saved_argv = sys.argv
+    sys.argv = ["fx_trade_bot_v685.py"]
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.argv = saved_argv
+    return module
 
 
-def _x_new(xgb_prob, direction, s, r):
-    """After W3: gate on the raw None only."""
-    xgb_none = xgb_prob is None
-    x = _x_raw(xgb_prob, direction)
-    if xgb_none:
-        x = max(0.0, min(100.0, s * 0.3 + r * 0.3))
-    return x
+def _shipped_x(bot, xgb_prob, direction):
+    """Run the real `calc_weighted_score` and read its X component back.
+
+    `REQUIRE_DIRECTION_CONSENSUS` is forced off so the direction is taken from
+    the sign of `gap` (BUY for gap > 0, SELL for gap < 0), which lets the call
+    reach the X computation without constructing a full 3-voter consensus.
+    """
+    prev = bot.REQUIRE_DIRECTION_CONSENSUS
+    bot.REQUIRE_DIRECTION_CONSENSUS = False
+    try:
+        d, parts = bot.calc_weighted_score(
+            pair="EUR_USD",
+            gap=GAP if direction == "BUY" else -GAP,
+            rsi_val=RSI,
+            adx_val=20.0,
+            xgb_prob=xgb_prob,
+            mc_pct_up=50.0,
+        )
+    finally:
+        bot.REQUIRE_DIRECTION_CONSENSUS = prev
+    assert d == direction, f"unexpected direction {d!r} for gap sign"
+    return parts["X"]
 
 
-def _x_old(xgb_prob, direction, s, r, xgb_missing_neutral=True):
-    """Before W3: `if X == 0.0 or _xgb_missing:`."""
-    xgb_missing = xgb_missing_neutral and (xgb_prob is None)
-    x = _x_raw(xgb_prob, direction)
-    if x == 0.0 or xgb_missing:
-        x = max(0.0, min(100.0, s * 0.3 + r * 0.3))
-    return x
+def test_buy_with_p_up_zero_keeps_its_zero(bot):
+    # A genuine P(up)=0.0 must NOT be rewritten as the synthetic fallback.
+    assert _shipped_x(bot, 0.0, "BUY") == 0.0
 
 
-S, R = 80.0, 40.0
-FALLBACK = max(0.0, min(100.0, S * 0.3 + R * 0.3))  # 36.0
+def test_sell_with_p_up_one_keeps_its_zero(bot):
+    assert _shipped_x(bot, 1.0, "SELL") == 0.0
 
 
-def test_buy_with_p_up_zero_keeps_its_zero():
-    assert _x_new(0.0, "BUY", S, R) == 0.0
-    # The old gate wrongly rewrote the genuine 0.0 as the synthetic fallback.
-    assert _x_old(0.0, "BUY", S, R) == pytest.approx(FALLBACK)
+def test_sell_with_p_up_zero_is_full_credit(bot):
+    assert _shipped_x(bot, 0.0, "SELL") == 100.0
 
 
-def test_sell_with_p_up_one_keeps_its_zero():
-    assert _x_new(1.0, "SELL", S, R) == 0.0
-    assert _x_old(1.0, "SELL", S, R) == pytest.approx(FALLBACK)
+def test_missing_model_falls_back_with_switch_on(bot, monkeypatch):
+    monkeypatch.delenv("OPT_XGB_MISSING_NEUTRAL", raising=False)
+    assert _shipped_x(bot, None, "BUY") == pytest.approx(FALLBACK, abs=0.1)
+    assert _shipped_x(bot, None, "SELL") == pytest.approx(FALLBACK, abs=0.1)
 
 
-def test_sell_with_p_up_zero_is_full_credit_in_both():
-    assert _x_new(0.0, "SELL", S, R) == 100.0
-    assert _x_old(0.0, "SELL", S, R) == 100.0
+def test_missing_model_falls_back_with_switch_off(bot, monkeypatch):
+    # With OPT_XGB_MISSING_NEUTRAL off the old code let a missing SELL score
+    # X=100; the fix must return the same fallback as with the switch on.
+    monkeypatch.setenv("OPT_XGB_MISSING_NEUTRAL", "0")
+    assert _shipped_x(bot, None, "BUY") == pytest.approx(FALLBACK, abs=0.1)
+    assert _shipped_x(bot, None, "SELL") == pytest.approx(FALLBACK, abs=0.1)
 
 
-def test_missing_model_falls_back_with_switch_on_and_off():
-    for switch in (True, False):
-        assert _x_new(None, "BUY", S, R) == pytest.approx(FALLBACK)
-        assert _x_new(None, "SELL", S, R) == pytest.approx(FALLBACK)
-    # Old behaviour when the switch was off: the missing SELL scored full X=100.
-    assert _x_old(None, "SELL", S, R, xgb_missing_neutral=False) == 100.0
-    assert _x_old(None, "BUY", S, R, xgb_missing_neutral=False) == pytest.approx(FALLBACK)
-
-
-def test_only_a_genuine_zero_or_missing_changes():
-    """Sanity: interior probabilities are untouched by the fix."""
+def test_interior_probabilities_are_unchanged(bot):
     for p in (0.2, 0.5, 0.8):
-        for direction in ("BUY", "SELL"):
-            assert _x_new(p, direction, S, R) == _x_old(p, direction, S, R)
+        assert _shipped_x(bot, p, "BUY") == pytest.approx(p * 100.0, abs=0.1)
+        assert _shipped_x(bot, p, "SELL") == pytest.approx((1.0 - p) * 100.0, abs=0.1)
