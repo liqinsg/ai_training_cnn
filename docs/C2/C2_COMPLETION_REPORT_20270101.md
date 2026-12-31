@@ -13,17 +13,24 @@
 
 - **P1 全部落地并通过验收**：W3（XGB 回退门控修复）、W6（评估/执行/持仓三集合拆分）、W1（28 对登记表）、W2（NZD/CAD 强弱层，路径 A）、W7（共享核观察层 + 零耦合检查）。
 - **P2（W4）落地**：执行路径全扫描开关 `C2_EXEC_FULL_SCAN`，默认关、与基线逐位一致。
-- **老 8 对行为等价**成立：三集合在开关关时塌缩到 EXEC，且老 6 币的最强3∪最弱3 已覆盖全部 6 币，Top-3×3 对老对不构成排除。
+- **老 8 对行为等价**：开关关时三集合塌缩到 EXEC（与基线逐位一致）；开关开时评估覆盖 28 对，但**下单集合仍受 Top-3×3 约束**（`(Top 3×3 ∩ EXEC_PAIRS) ∪ C2_EXEC_EXTRA`）。
+  - ⚠️ **订正**：本报告原称「老 6 币的最强3∪最弱3 已覆盖全部 6 币，Top-3×3 对老对不构成排除」**有误**。每对需一强一弱两腿，**同组内的对会被排除**（如 EUR_AUD 在 EUR 强、AUD 弱时仍可能出局）。故开启 `C2_EXEC_FULL_SCAN` **确实**会改变老对交易，**L2 归因仍需要**——与 spec [§W4 L120](./C2_DEVELOPMENT_SPEC_v2_20261231.md) 一致。该错误声明亦出现在 commit `1e7c20c` 与代码注释中，已在 `1ba62d3` 一并订正。
 - **未完成项**均为**数据/运行期依赖**或**明确归属后续阶段**（P0 分支判定、P3 离线回放、P3.5·W5 校准、P4–P6 上线），不在本轮代码交付范围内（见 §6）。
-- **代码层验收**：全套件（忽略既存收集错误的 `test_risk_control.py`）**32 failed / 568 passed**，与基线失败集**完全一致**，零新增回归。
+- **代码层验收**：全套件（忽略既存收集错误的 `test_risk_control.py`）**32 failed / 578 passed**，与基线失败集**完全一致**，零新增回归（第二轮复审后 +1 测试）。
 
 ---
 
-## 2. 提交清单（基线 `988d199` → HEAD）
+## 2. 提交清单（基线 `988d199` → HEAD `1ba62d3`）
 
 | 提交 | 内容 |
 | --- | --- |
-| `1e7c20c` | **feat(c2-w4)**：执行路径全扫描开关 `C2_EXEC_FULL_SCAN`（默认关）+ 纯函数 `_select_scan_source` |
+| `1ba62d3` | **fix(c2-w6)**：可执行集合 = `(Top 3×3 ∩ EXEC_PAIRS) ∪ C2_EXEC_EXTRA`；"top" 取数名单同并入；空 Top-3×3 两路回退对齐；订正「Top-3×3 不排除老对」错误声明 |
+| `738c2f9` | **chore(c2-w7)**：移除 repo 内共享核重复副本 `currency_strength/`（先备份至 `/home/ubuntu/backups/currency_strength_repo_copy_20270101/`） |
+| `e48ce4b` | **chore(c2-w6)**：记录整轮耗时（spec §W6 L86） |
+| `cd654db` | **fix(c2-w6)**：`POSITION_PAIRS` 并入账户中本 bot 未平仓的对 |
+| `02c925d` | **fix(c2-w6)**：评估开启时仍以 Top-3×3 ∩ EXEC_PAIRS 约束可执行集合 |
+| `98dfe0b` | **docs(c2)**：本报告**第一版**（早于上表 3 个 fix，其「提交清单 / `POSITION_PAIRS` 描述」以本表为准） |
+| `1e7c20c` | **feat(c2-w4)**：执行路径全扫描开关 `C2_EXEC_FULL_SCAN`（默认关）+ 纯函数 `_select_scan_source`（其提交信息含已被 `1ba62d3` 订正的错误声明） |
 | `9368409` | **test(c2-w7)**：共享核零耦合检查（AST 遍历，跳过懒加载遗留模块） |
 | `e6c1efb` | **feat(c2-w2)**：NZD/CAD 强弱层（路径 A，只给 NZD/CAD 记分） |
 | `bc9e2ab` | **feat(c2-w6-w1)**：评估/执行/持仓三集合拆分 + 28 对评估宇宙登记表 |
@@ -31,6 +38,8 @@
 | `3423ca3` | **fix(c2-w3)**：XGB 回退门控仅按原始 `None`（不再把真实 X=0 当缺失） |
 | `dd4a98e` / `9ef222b` / `a230964` | docs(c2)：v1→v2 实施文档与评审订正 |
 | `151261f` 及更早 | 28 对观察层（W7 共享核 + 影子日志 + fail-safe 接线） |
+
+- ⚠️ 外部提交 `b95daa2`（"currency strength bugfix"）曾在 repo 根新增共享核重复副本 `currency_strength/`，已由 `738c2f9` 移除；规范副本为 gemini_ai 的 editable 安装。
 
 ---
 
@@ -45,13 +54,20 @@
 
 ### W6 — 三集合拆分（P1 第一项）
 
-- **集合派生**（[fx_trade_bot_v685.py](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L2014-L2039)）：
+- **集合派生**（[fx_trade_bot_v685.py](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L2078-L2092)）：
   - `EXEC_PAIRS` = 现 profile 白名单 ∪ `C2_EXEC_EXTRA` → 下单、冲突收敛、敞口仲裁、轮换、持续期计数
   - `EVAL_PAIRS` = 开关开时 28 对，否则 = `EXEC_PAIRS` → 取数、D-Gate、MC、XGB、打分、审计
-  - `POSITION_PAIRS` = `EVAL_PAIRS ∪ EXEC_PAIRS` → 持仓扫描、exit 管理、`MAX_OPEN` 计数
+  - `POSITION_PAIRS` = `EVAL_PAIRS ∪ EXEC_PAIRS`（导入时；开关关时塌缩为 `EXEC_PAIRS`）→ 持仓扫描、exit 管理、`MAX_OPEN` 计数
+- **可执行集合**（运行期，`_resolve_exec_roster`，`1ba62d3`）：
+  - 开关关 → `EXEC_PAIRS` 逐位（基线）；
+  - 开关开 + 全扫描关 → `(Top 3×3 ∩ EXEC_PAIRS) ∪ C2_EXEC_EXTRA`，仍受 `MIN_STRENGTH_GAP` 逐对闸门；
+  - 开关开 + 全扫描开 → `EXEC_PAIRS`（W4 有意放宽）；空 Top-3×3 → 回退全部 `EXEC_PAIRS`（两路一致）。
+  - NZD/CAD canary 说明：Top-3×3 只对原 6 币排名，含 NZD/CAD 的对（如 `EUR_NZD`）**加进 `C2_EXEC_EXTRA` 后即可在正常周期交易**——"top" 取数名单与可执行集合两处均并入，缺一不可。
+- **POSITION_PAIRS 运行期并入**（`_owned_position_pairs`，`cd654db`）：`main()` 起始处读一次账户 OpenTrades，把**本 bot 拥有**的未平仓标的映射回内部对并入 `POSITION_PAIRS`——回滚 canary 后其仓位仍受 trailing / time-expiry 管理。
 - **关键改造**：Step 7 白名单硬 `continue` 改为 `_exec_pair` 打标（不可执行对照常打分/审计）；`rank_candidates` 后经 `_drop_non_executable` 立即移除并记 `NOT_EXECUTABLE`（在持续期闸门/收敛/仲裁/轮换之前）；quick-flip / direction-flip / pyramiding / `_pending_flips` / `held_scores` 全部 `and _exec_pair` 门控；`NOT_EXECUTABLE` 行从 C1 `entry_supply_blocked` 排除。
+- **整轮耗时**：`main()` 末尾记 `⏱️ CYCLE TIME`（`e48ce4b`，spec §W6 L86）。
 - **W5 前置**：审计 `score_parts` 增加 `gap_raw`（随 W6 提交）。
-- **测试**：`tests/test_c2_w6_sets.py` — **19 passed**（开关关 EVAL==POSITION==EXEC；开关开 EVAL=28 且 EXEC 不变；POSITION=并集；移出名单持仓仍在 POSITION_PAIRS；**不可执行 SELL EUR_NZD 与可执行 BUY AUD_NZD 互不影响**，驱动真函数 `_drop_non_executable`；各消费点接线源码守卫）。
+- **测试**：`tests/test_c2_w6_sets.py`（19 passed）+ `tests/test_c2_w6_exec_roster.py`（8 passed，真值表覆盖并集/去重/空集回退；extra 可执行且不放宽老对；接线源码守卫）+ `tests/test_c2_w6_position_pairs.py`。
 
 ### W1 — 28 对登记表
 
@@ -71,6 +87,7 @@
 - 28 对模块返回**报告对象**（非 v685 消费的币种分值），**不能**直接替换路径 A；`STRENGTH_28_ENABLED` 只控制观察日志，fail-safe、不参与决策。
 - **零耦合检查**（spec §W7 带路径）：`tests/test_strength_matrix_28.py::test_shared_core_has_zero_project_coupling` 用 AST 遍历 `currency_strength` 包，断言不 `import utils/config`、不读 `os.environ`。
 - **测试**：`tests/test_strength_matrix_28.py` — **5 passed**（含 universe=28、开关默认 off、离线 build_report OK、零耦合）。
+- **共享核单副本**（`738c2f9`）：repo 内 `currency_strength/` 曾是 `b95daa2` 引入的 3 文件剥离副本，从 repo 根运行时会**遮蔽** gemini_ai 的 editable 规范安装，致另一份的修复到不了本 bot。已先备份（`/home/ubuntu/backups/currency_strength_repo_copy_20270101/`）再从 git 移除；现 `import currency_strength` 解析到 gemini_ai 规范安装。
 - **接入执行层前**（前置，未做，见 §6）：`currency_strength` 写入 `requirements.txt`；孤儿 `UNIVERSE` 接线或删除。
 
 ### W4 — 执行路径全扫描（P2）
@@ -118,7 +135,7 @@
 | **P3.5 · W5 S 除数/阈值校准** | **阻塞** | 依赖 P3 的 28 对 `gap_raw` 分布（`gap_raw` 前置已随 W6 交付）；勿用旧 15 对外推。 |
 | **P4–P6 · 上线** | **运营，非代码** | demo 追加执行对、live 只读对账、live canary；各阶段回滚=清空开关。 |
 | **W7 "接入执行层前"前置** | **待办（明确后置）** | ① `currency_strength` 写入 `requirements.txt`（本地 editable 包，直写会破坏 `pip install -r`，需先确认安装方式）；② 孤儿 `UNIVERSE`（[global_portfolio_router.py](file:///home/ubuntu/projects/ai_training_cnn/global_portfolio_router.py#L78) 等）接线或删除，避免第二/三份 28 对定义漂移。二者按 spec 属"接入执行层前"闸门，非本轮验收。 |
-| **L2 归因** | **待运行期补** | W4 开关开、老对入选逐条说明；`C2_EXEC_FULL_SCAN` 只在执行名单含 >6 币时才改变集合。 |
+| **L2 归因** | **待运行期补** | W4 开关开、老对入选逐条说明。⚠️ 订正：`C2_EXEC_FULL_SCAN` **会**改变老对入选（Top-3×3 确实排除老对，见 §1），**与执行名单币种数无关**；原「只在含 >6 币时才改变集合」的表述有误。 |
 
 ---
 
@@ -131,6 +148,8 @@
 | §8 P6 回撤触发 | 分母 = canary 启动时账户净值；3% 阈值按实际手数在 P6 前重定。 |
 | canary 对数 | 待 P4/P6 按 5 笔/日 目标实测后定。 |
 
+> 上述四项于 2027-01-01 经 Owner 复审确认（含 `USD_JPY` **不设例外**）。
+
 ---
 
 ## 8. 复现命令
@@ -142,6 +161,8 @@ python -m pytest tests/ -q --ignore=tests/test_risk_control.py
 # 本轮各工作项
 python -m pytest tests/test_xgb_fallback_gate_w3.py -q      # W3
 python -m pytest tests/test_c2_w6_sets.py -q                # W6 + W1
+python -m pytest tests/test_c2_w6_exec_roster.py -q         # W6 可执行集合（含 C2_EXEC_EXTRA 并入）
+python -m pytest tests/test_c2_w6_position_pairs.py -q      # W6 POSITION_PAIRS 并入
 python -m pytest tests/test_c2_w2_ccy8.py -q                # W2
 python -m pytest tests/test_strength_matrix_28.py -q        # W7
 python -m pytest tests/test_c2_w4_full_scan.py -q           # W4
@@ -155,4 +176,5 @@ python -m pytest tests/test_c2_w4_full_scan.py -q           # W4
 - 28 对请求量 → 下单延迟/限速 → P4 记录耗时与点差。
 - XGB 模型过期走合成 X → P3/P4 前确认 `[ML-STATE]` 为 AVAILABLE。
 - 两份 28 对定义漂移 → 单一事实来源 `EVAL_UNIVERSE`；`mc_data.yml` 加一致性测试；孤儿 `global_portfolio_router.py` 待收敛。
-- **下一步**：等 post-T2 数据 → P0 分支判定；指定 P3 回放入口 → 产出 `gap_raw` 分布 → W5 校准 → P4 demo。
+- 共享核副本漂移 → 单一副本（gemini_ai editable 安装）；repo 内副本已移除（`738c2f9`），备份在 `/home/ubuntu/backups/`。
+- **下一步**：等 post-T2 数据 → P0 分支判定；指定 P3 回放入口 → 产出 `gap_raw` 分布 → W5 校准 → P4 demo（`C2_EXEC_EXTRA` 放新对；如含全扫描则开 `C2_EXEC_FULL_SCAN`，并补 L2 归因）。
