@@ -91,7 +91,7 @@
 
 | 步 | 内容 | 代码锚点 | 性质 |
 |---|---|---|---|
-| ① | **新增评估宇宙（不碰执行名单）**：`forex_pairs.json` **新增 `EVAL_UNIVERSE`(28)**；`DEFAULT_PAIRS` / `WHITELIST` **不动**（`config_bot` 由同一 list 派生 `WHITELIST` 与 `ALL_PAIRS`，扩它即放开下单）；`ALL_PAIRS`（已知符号，供评估取数）与 `YAHOO_TO_OANDA` 映射 = `DEFAULT_PAIRS ∪ EVAL_UNIVERSE`，**只增不减**（未平仓位需要映射） | [fx_trade_bot_v685.py L1894](../../fx_trade_bot_v685.py#L1894) / [L1908](../../fx_trade_bot_v685.py#L1908) / [L1931](../../fx_trade_bot_v685.py#L1931)；[forex_pairs.json](../../forex_pairs.json)；[config_bot.py L36](../../config_bot.py#L36) / [L195-196](../../config_bot.py#L195-L196) | **硬前置**（否则 L1931 之后不认识的符号被**静默丢弃**）；**不得**扩 `WHITELIST`，否则 W6 落地前即放开下单 |
+| ① | **新增评估宇宙（不碰执行名单与扫描名单）**：`forex_pairs.json` **新增 `EVAL_UNIVERSE`(28)**；`DEFAULT_PAIRS` / `WHITELIST` / `ALL_PAIRS` **一律不动**——`config_bot` 由同一 list 派生 `WHITELIST` 与 `ALL_PAIRS`（`ALL_PAIRS` 驱动扫描 / 取数 / D-Gate，无开关扩它即偏离基线）；只扩 `YAHOO_TO_OANDA` **映射表** = `DEFAULT_PAIRS ∪ EVAL_UNIVERSE`，**只增不减**（未平仓位需要映射）。**28 对进入评估走 W6 的 `EVAL_PAIRS`（受 `C2_EVAL_ENABLED` 门控），不由本项直接生效** | [fx_trade_bot_v685.py L1894](../../fx_trade_bot_v685.py#L1894) / [L1908](../../fx_trade_bot_v685.py#L1908) / [L1931](../../fx_trade_bot_v685.py#L1931)；[forex_pairs.json](../../forex_pairs.json)；[config_bot.py L36](../../config_bot.py#L36) / [L195-196](../../config_bot.py#L195-L196) | **硬前置**（否则映射缺失的符号在 L1931 后被**静默丢弃**）；**不得**扩 `WHITELIST`/`ALL_PAIRS`，否则 W6 落地前即放开下单 / 偏离基线 |
 | ② | **补 NZD/CAD 强弱层（路径 A）**：增加锚对 NZD_USD / USD_CAD / NZD_JPY / CAD_JPY / AUD_NZD / NZD_CAD，但**只给 NZD / CAD 记分，原 6 币的样本与分值逐字段不变**。⚠️ **不可**用"6→8 全量重算"：`build_strength_matrix` 对每个币的锚对取平均 → USD/JPY 等老币分值也会变，**直接违反 P1 的老 8 对等价验收**。⚠️ **币域扩与锚对扩必须同一 commit**：只扩币域不扩锚对 → NZD/CAD 样本数恒 0、强度恒 0.0（幻零）。⚠️ `build_top_pairs` 在 `C2_EXEC_FULL_SCAN` 关时**只对原 6 币排名**，否则 NZD/CAD 会挤掉老币种的 Top3/Bottom3。验收断言 **NZD/CAD 强度样本数 > 0 且符号 / 时间对齐**（`gap != None` 不足以防幻零）。⚖️ 口径不对称，W5 复评 | [utils/strategy_config.py L10](../../utils/strategy_config.py#L10) / [L13](../../utils/strategy_config.py#L13)；[strategy_helpers.py L194](../../utils/strategy_helpers.py#L194) | 阻断级（否则 13/28 对 `gap=None`） |
 | ③ | **修 `X==0.0` 回退门控**：仅按**原始 `None`** 门控（在 L2442 覆盖 `xgb_prob` 前记 `_xgb_none = xgb_prob is None`，改 `if _xgb_none:`）；**勿用 `_xgb_missing`**——`XGB_MISSING_NEUTRAL` 关时它恒假 | [fx_trade_bot_v685.py L2441-L2442](../../fx_trade_bot_v685.py#L2441-L2442)、[L2554-L2555](../../fx_trade_bot_v685.py#L2554-L2555) | 正确性，一行 + 测试（**独立先行**） |
 | ④ | **候选源改全 universe**（弃"最强 3×最弱 3"）：评估路径在 W6 已全量，本项只加真实开关 `C2_EXEC_FULL_SCAN` 决定**执行路径**（现 `USE_TOP_PAIRS_ONLY` 在 v685 写死 `True`，配置无法关闭） | [build_top_pairs L2274](../../fx_trade_bot_v685.py#L2274)；[L495](../../fx_trade_bot_v685.py#L495) | 结构性（P2） |
@@ -138,7 +138,7 @@
    - **"新增放行"定义**：标的 ∈ `C2_EXEC_EXTRA`（canary 新对）、**实际成交**（有 `trade_id`）的单子；"获准未成交"**单独列出**、不计入分子分母。**唯一键** `(cycle_id, instrument, direction)`，同周期重复计 1。
    - **敞口口径**：BUY B/Q → B +1、Q −1；SELL → B −1、Q +1。现拥挤单 `EUR_USD`/`GBP_USD`/`AUD_JPY` SELL 即**做多 USD 和 JPY**（**勿**按 v1 的"非 USD/JPY 同向 SELL"口径，那会把最拥挤的单子全算作"分散"）。
    - ⚖️ **未决**：按此定义 `USD_JPY` 任一方向都计为拥挤；是否例外由 Owner 定。
-   - ⚠️ **样本现实**：canary 新对若 ~5 笔/日，凑满 100 笔需 ~20 交易日，窗口可能拖至数月；需尽快判定则须放宽 canary 对数或延窗（⚖️）。样本 < 100 条则延窗，不降阈值。
+   - ⚠️ **样本现实**：20 交易日窗口内需 canary 新对 **≥5 笔/日**（≈100 笔）才够判定；若仅 1 笔/日，凑满 100 笔需 **~100 交易日**。故须**尽早**评估 canary 对数能否支撑 5 笔/日（⚖️）；样本 < 100 条则延窗，不降阈值。
 3. **桶触顶缓解**：`[S2] buckets_at_cap` 的 USD/JPY 触顶周期占比，相对 **post-T2 基线**（`MAX_PER_CURRENCY=5` 已于 2026-12-31 上线，见下方口径警告）下降。
 4. **不触发瓶颈迁移**：监控 `PERSIST_BARS_NOT_MET` / `DUP_OWNED` / `CCY_DIR_CONFLICT` 是否**升为新主力**（见 §7 分支③）。
 
@@ -204,7 +204,7 @@ C1 连续 2–3 交易日画像出来后，按分支落地方案（Owner 已定�
    - **分支②** → **先试阶梯 1（精细化配额）**，再视情立项 C2；
    - **分支③** → **重新校准持久性 / 冲突**（**≠ 直接立项 C2**）。
    （⚠️ 三分支中**只有 ② 直接导向 C2**；③ 不等于"做 C2"。）
-3. **若确定做 C2**：从 **P1 的 ⑥ W6 三集合拆分开始**（**不是**先改登记表）——`WHITELIST`/`DEFAULT_PAIRS`/`ALLOWED_PAIRS` 不动；再 ①（新增 `EVAL_UNIVERSE`，**不扩 `WHITELIST`**）→ ②（NZD/CAD 强弱，路径 A）→ ⑦。**不先拆三集合就动登记表 = 新对直接进 live。**
+3. **若确定做 C2**：从 **P1 的 ⑥ W6 三集合拆分开始**（**不是**先改登记表）——`WHITELIST`/`DEFAULT_PAIRS`/`ALL_PAIRS`/`ALLOWED_PAIRS` 不动；再 ①（新增 `EVAL_UNIVERSE` + 映射表，**不扩 `WHITELIST`/`ALL_PAIRS`**）→ ②（NZD/CAD 强弱，路径 A）→ ⑦。**不先拆三集合就动登记表 = 新对直接进 live。**
 4. **独立任务**：① **P3 离线回放入口**（现无入口，须先定义，见 §5 P3）；② `score_parts` 增加 `gap_raw`（随 W6 提交）。
 5. **每一步独立 feature flag + 独立可回滚**；老 8 对基线**始终可比**。
 6. 每阶段产出**书面审计**（沿用本项目 `docs/` 命名 `TOPIC_YYYYMMDD.md` 风格）。

@@ -89,7 +89,7 @@ W3 是缺陷修复，不设开关，用单提交 revert。
 
 ### W1 登记表
 
-- `forex_pairs.json` **新增** `EVAL_UNIVERSE`（28 对）。`DEFAULT_PAIRS` 不改：缺桶的 profile 会回退到它。
+- `forex_pairs.json` **新增** `EVAL_UNIVERSE`（28 对）。`DEFAULT_PAIRS` / `ALL_PAIRS` / `WHITELIST` 不改（`ALL_PAIRS` 驱动扫描 / 取数 / D-Gate；缺桶的 profile 回退到 `DEFAULT_PAIRS`）。28 对进入评估走 W6 的 `EVAL_PAIRS`。
 - 映射表 = `DEFAULT_PAIRS ∪ EVAL_UNIVERSE`，v685 内置兜底同步。映射**只增不减**，不随开关回滚（未平仓位需要它）。
 - `config.py` 另有一份 `DEFAULT_PAIRS`（`retrain_model.py` 使用），本期不动。
 - 验收：28 对均可映射；各 profile 的 `ALLOWED_PAIRS` 与基线相同。
@@ -188,7 +188,7 @@ W3 是缺陷修复，不设开关，用单提交 revert。
 | 分支 | 条件                                                                                                                       | 动作                                   |
 | ---- | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
 | ①   | `[S1]` CCY_BUCKET < 40% **且** `[S2]` USD/JPY 触顶 < 10%，连续 ≥3 交易日                                        | 暂缓 C2                                |
-| ③   | CCY_BUCKET < 70%，且 `PERSIST_BARS_NOT_MET` / `DUP_OWNED` / `CCY_DIR_CONFLICT` 升为拒因首位（较基线 +≥10 个百分点） | 重校准持续期、审视冲突、评估 scale-out |
+| ③   | CCY_BUCKET < 70%，且 `PERSIST_BARS_NOT_MET` / `DUP_OWNED` / `CCY_DIR_CONFLICT` **升为拒因分布首位**（⚠️ 判定窗即首个 post-T2 数据，**无同口径历史基线可加**；以"升为拒因首位"为**主判据**，"较基线 +≥10 个百分点"待积累 ≥2 个 post-T2 窗后再启用） | 重校准持续期、审视冲突、评估 scale-out |
 | ②   | CCY_BUCKET ≥ 70% 持续；①③ 之外的中段也归此                                                                              | 先试精细化配额，再视情立项 C2          |
 
 ---
