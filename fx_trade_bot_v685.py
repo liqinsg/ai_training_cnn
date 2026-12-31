@@ -1404,7 +1404,9 @@ def _select_scan_source(c2_eval_enabled, use_top_pairs_only, c2_exec_full_scan):
     return "full"
 
 
-def _resolve_exec_roster(c2_eval_enabled, c2_exec_full_scan, exec_pairs, top_selected):
+def _resolve_exec_roster(
+    c2_eval_enabled, c2_exec_full_scan, exec_pairs, exec_extra, top_selected
+):
     """[C2 W6] The pairs this run may actually OPEN (order / flip / pyramid / rotate).
 
     Turning the eval universe ON must not widen the ordering set: while the W4
@@ -1412,12 +1414,28 @@ def _resolve_exec_roster(c2_eval_enabled, c2_exec_full_scan, exec_pairs, top_sel
     pair the switch-off run never considered can never reach an order. The full
     scan (P2 / C2_EXEC_FULL_SCAN) lifts the restriction deliberately; with the
     eval universe OFF the baseline whitelist roster is returned verbatim.
+
+    `exec_extra` (C2_EXEC_EXTRA) is admitted explicitly: those pairs carry a
+    currency the Top-3×3 over the original six can never rank (e.g. NZD/CAD), so
+    without this they could never trade even though they sit in the execution
+    roster. They still pass the per-pair MIN_STRENGTH_GAP gate downstream.
+
+    An empty Top-3×3 (every gap below TOP_PAIRS_MIN_GAP) falls back to the whole
+    execution roster, matching the switch-off "top" fallback so both paths order
+    the same set.
+
     Pure — no globals, so the caller's `top_selected` (built by build_top_pairs)
     is passed in rather than recomputed here.
     """
     if c2_eval_enabled and not c2_exec_full_scan:
         allowed = set(exec_pairs)
-        return [p for p in top_selected if p in allowed]
+        roster = [p for p in top_selected if p in allowed]
+        if not roster:
+            return list(exec_pairs)
+        for p in exec_extra:
+            if p not in roster:
+                roster.append(p)
+        return roster
     return list(exec_pairs)
 
 
@@ -2095,10 +2113,12 @@ POSITION_PAIRS = list(dict.fromkeys(list(EVAL_PAIRS) + list(EXEC_PAIRS)))
 C2_CCY8_ENABLED = _c2_flag("C2_CCY8_ENABLED", False)
 # C2 W4: execution-path full scan. OFF keeps the Top-3×3 candidate source
 # (`USE_TOP_PAIRS_ONLY`, hard-wired True in the baseline); ON makes the source
-# every EXEC_PAIRS entry (gap resolved later by MIN_STRENGTH_GAP). Because the
-# old 6-currency strongest-3 ∪ weakest-3 already spans all 6, Top-3×3 excludes
-# nothing for old pairs — the switch only bites once the execution roster
-# carries more than 6 currencies (C2_EXEC_EXTRA / 8-currency matrix).
+# every EXEC_PAIRS entry (gap resolved later by MIN_STRENGTH_GAP). Top-3×3 DOES
+# exclude old pairs: a pair needs one strongest-3 leg and one weakest-3 leg, so
+# both-in-the-same-group pairs (e.g. EUR_AUD when EUR is strong and AUD weak-ish)
+# drop out even though all six currencies are ranked. The switch therefore
+# changes old-pair trading for any execution roster with >3 pairs, and the W4
+# change is attributed pair-by-pair under the §5-1 L2 rule (spec §W4 L120).
 C2_EXEC_FULL_SCAN = _c2_flag("C2_EXEC_FULL_SCAN", False)
 log.info(
     f"🧩 C2 SETS: EVAL_ENABLED={C2_EVAL_ENABLED} CCY8_ENABLED={C2_CCY8_ENABLED} "
@@ -3386,8 +3406,9 @@ def main():
         C2_EVAL_ENABLED, USE_TOP_PAIRS_ONLY, C2_EXEC_FULL_SCAN
     )
     # [C2 W6] Top-3×3 over the ORIGINAL currencies / EXEC_PAIRS. Built whenever
-    # the full scan is OFF: it IS the fetch list for the "top" source, and it is
-    # the *executable* subset for the "eval" source (see _resolve_exec_roster).
+    # the full scan is OFF: it IS the fetch list for the "top" source (plus
+    # C2_EXEC_EXTRA, below), and it is the *executable* old-pair subset for the
+    # "eval" source (C2_EXEC_EXTRA is unioned in there — see _resolve_exec_roster).
     # C2 W2 keeps ranking only the ORIGINAL currencies — the NZD/CAD anchors are
     # evaluation-only and must not displace the old strongest/weakest.
     _top_exec = []
@@ -3402,10 +3423,12 @@ def main():
             whitelist=(EXEC_PAIRS if ALLOWED_PAIRS is not None else None),
         )
     # [C2 W6] The pairs allowed to OPEN this run. Switch OFF → the baseline roster
-    # verbatim; eval ON + full scan OFF → Top-3×3 ∩ EXEC_PAIRS, so an evaluate run
-    # orders the SAME pairs the switch-off run would (no widening from scoring 28).
+    # verbatim; eval ON + full scan OFF → (Top-3×3 ∩ EXEC_PAIRS) ∪ C2_EXEC_EXTRA,
+    # so an evaluate run orders the SAME old pairs the switch-off run would (no
+    # widening from scoring 28) while the explicitly-added canary pairs stay
+    # executable. Empty Top-3×3 → full EXEC_PAIRS (same fallback as the "top" path).
     _exec_roster = _resolve_exec_roster(
-        C2_EVAL_ENABLED, C2_EXEC_FULL_SCAN, EXEC_PAIRS, _top_exec
+        C2_EVAL_ENABLED, C2_EXEC_FULL_SCAN, EXEC_PAIRS, _C2_EXEC_EXTRA, _top_exec
     )
     _exec_roster_set = set(_exec_roster)
 
@@ -3423,6 +3446,14 @@ def main():
         if not selected_pairs:
             log.warning("⚠️ No high-gap pairs found — falling back to full scan")
             selected_pairs = EXEC_PAIRS[:]
+        else:
+            # C2 W6: the Top-3×3 builder only ranks the original six currencies, so
+            # a C2_EXEC_EXTRA pair (e.g. EUR_NZD, needing NZD) can never appear in
+            # it — admit those pairs to the fetch/score list directly. The per-pair
+            # MIN_STRENGTH_GAP gate still applies downstream.
+            for _p in _C2_EXEC_EXTRA:
+                if _p not in selected_pairs:
+                    selected_pairs.append(_p)
         log.info(
             f"🎯 MODE: Top-{TOP_PAIRS_COUNT} strength active → {len(selected_pairs)} candidates"
         )
