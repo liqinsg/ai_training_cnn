@@ -20,6 +20,7 @@ sys.path.insert(0, str(BASE_DIR))
 import config
 from config_oanda import api, request_with_retry
 from telegram_message import send_telegram_message
+from utils.prob_zone_sizing import to_mc_key
 
 
 # ==========================================
@@ -80,14 +81,16 @@ if forex_market_closed():
 # 📥 DATA FETCH — H4 / AUTO‑RESAMPLE
 # ==========================================
 def fetch_h4_data(pair: str) -> pd.DataFrame:
+    # OANDA 名（EUR_USD）→ yfinance 符号（EURUSD=X），否则 yf.download 拉不到数据。
+    symbol = to_mc_key(pair)
     try:
-        df = yf.download(pair, period="30d", interval="4h", progress=False)
+        df = yf.download(symbol, period="30d", interval="4h", progress=False)
         if len(df) >= LOOKBACK_H4:
             return df[["Open", "High", "Low", "Close"]].dropna()
     except Exception:
         pass
     try:
-        df = yf.download(pair, period="60d", interval="1h", progress=False)
+        df = yf.download(symbol, period="60d", interval="1h", progress=False)
         if df.empty:
             return pd.DataFrame()
         return (

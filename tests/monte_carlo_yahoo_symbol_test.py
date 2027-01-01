@@ -22,28 +22,24 @@ class FakeYahooFinance:
         return next(self.frames)
 
 
-def _load_fetch_data(fake_yf):
+def _load_fetch_h4_data(fake_yf):
     tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
     function = next(
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "fetch_data"
+        if isinstance(node, ast.FunctionDef) and node.name == "fetch_h4_data"
     )
     namespace = {
         "yf": fake_yf,
         "pd": pd,
         "to_mc_key": to_mc_key,
-        "YF_PERIOD_FULL": "30d",
-        "YF_INTERVAL": "4h",
-        "YF_PERIOD_RESAMPLE": "60d",
-        "LOOKBACK": 2,
-        "TF": "H4",
+        "LOOKBACK_H4": 2,
     }
     exec(
         compile(ast.Module(body=[function], type_ignores=[]), str(SCRIPT), "exec"),
         namespace,
     )
-    return namespace["fetch_data"]
+    return namespace["fetch_h4_data"]
 
 
 @pytest.mark.parametrize(
@@ -53,7 +49,7 @@ def _load_fetch_data(fake_yf):
         ("GBP_JPY", "GBPJPY=X"),
     ],
 )
-def test_fetch_data_translates_oanda_pair_for_yahoo(pair, yahoo_symbol):
+def test_fetch_h4_data_translates_oanda_pair_for_yahoo(pair, yahoo_symbol):
     frame = pd.DataFrame(
         {
             "Open": [1.0, 1.1],
@@ -64,17 +60,17 @@ def test_fetch_data_translates_oanda_pair_for_yahoo(pair, yahoo_symbol):
     )
     yahoo = FakeYahooFinance([frame])
 
-    result = _load_fetch_data(yahoo)(pair)
+    result = _load_fetch_h4_data(yahoo)(pair)
 
     assert not result.empty
     assert yahoo.calls[0][0] == yahoo_symbol
     assert len(yahoo.calls) == 1
 
 
-def test_fetch_data_uses_yahoo_symbol_for_fallback_download_too():
+def test_fetch_h4_data_uses_yahoo_symbol_for_fallback_download_too():
     yahoo = FakeYahooFinance([pd.DataFrame(), pd.DataFrame()])
 
-    result = _load_fetch_data(yahoo)("EUR_USD")
+    result = _load_fetch_h4_data(yahoo)("EUR_USD")
 
     assert result.empty
     assert [call[0] for call in yahoo.calls] == ["EURUSD=X", "EURUSD=X"]
