@@ -112,6 +112,18 @@ def test_d_gate_confirm_bars_parses_to_two_not_twenty_one(cb, pid):
     assert cfg["D_GATE_BUFFER_PCT"] / 100.0 == 0.0015      # 0.15%
 
 
+def test_bot_derives_confirm_bars_from_the_label_not_from_all_digits():
+    """D_GATE_CONFIRM_BARS is derived by the bot, not emitted by build_profile_cfg."""
+    src = _src()
+    assert (
+        'D_GATE_CONFIRM_BARS = int(str(D_GATE_CONFIRM).strip().lower().split("h")[0])'
+        in src
+    ), (
+        "the bot must parse the '2H1' label with split('h')[0]; joining all digits "
+        "would silently require 21 confirming bars"
+    )
+
+
 # ── 4) Bot wiring ────────────────────────────────────────────────────────────
 
 def _src():

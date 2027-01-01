@@ -32,6 +32,23 @@ except ImportError:  # pragma: no cover - 环境依赖
     yaml = None
 
 # ---------- 共享核（实现来源） ----------
+# 防御：仓库内若残留一个只剩 __pycache__ 的 ``currency_strength/`` 目录，Python 会把它
+# 当成 namespace package，且在 sys.path 上抢在已安装包之前 → ``currency_strength.strength``
+# 解析到空目录，CandleProvider 等导出全缺失（收集期 ERROR），整个观察层被静默禁用。
+# 这里在真正 import 之前 fail-fast，把「环境劫持」变成一条可操作的报错。
+import currency_strength as _core_pkg
+
+_ROOT = Path(__file__).resolve().parent.parent
+_core_paths = [Path(p).resolve() for p in getattr(_core_pkg, "__path__", [])]
+if not _core_paths or any(_ROOT == p or _ROOT in p.parents for p in _core_paths):
+    raise ImportError(
+        f"currency_strength 解析到了仓库内目录 {_core_paths or '<namespace package>'} "
+        f"(仓库根 {_ROOT})。仓库里残留的 currency_strength/（通常只剩 __pycache__）会作为 "
+        "namespace package 抢在已安装的 pip 包之前，导致 CandleProvider 等导出缺失"
+        "（表现为收集期 ImportError，观察层被静默禁用）。请删除该残留目录后重跑，例如："
+        f" rm -rf {_ROOT / 'currency_strength'}"
+    )
+
 from currency_strength import strength as _core
 from currency_strength.strength import (
     CandleProvider,
