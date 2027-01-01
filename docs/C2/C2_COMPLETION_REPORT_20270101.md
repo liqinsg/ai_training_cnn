@@ -14,7 +14,7 @@
 - **P1 全部落地并通过验收**：W3（XGB 回退门控修复）、W6（评估/执行/持仓三集合拆分）、W1（28 对登记表）、W2（NZD/CAD 强弱层，路径 A）、W7（共享核观察层 + 零耦合检查）。
 - **P2（W4）落地**：执行路径全扫描开关 `C2_EXEC_FULL_SCAN`，默认关、与基线逐位一致。
 - **老 8 对行为等价**：开关关时三集合塌缩到 EXEC（与基线逐位一致）；开关开时评估覆盖 28 对，但**下单集合仍受 Top-3×3 约束**（`(Top 3×3 ∩ EXEC_PAIRS) ∪ C2_EXEC_EXTRA`）。
-  - ⚠️ **订正**：本报告原称「老 6 币的最强3∪最弱3 已覆盖全部 6 币，Top-3×3 对老对不构成排除」**有误**。每对需一强一弱两腿，**同组内的对会被排除**（如 EUR_AUD 在 EUR 强、AUD 弱时仍可能出局）。故开启 `C2_EXEC_FULL_SCAN` **确实**会改变老对交易，**L2 归因仍需要**——与 spec [§W4 L120](./C2_DEVELOPMENT_SPEC_v2_20261231.md) 一致。该错误声明亦出现在 commit `1e7c20c` 与代码注释中，已在 `1ba62d3` 一并订正。
+  - ⚠️ **订正**：本报告原称「老 6 币的最强3∪最弱3 已覆盖全部 6 币，Top-3×3 对老对不构成排除」**有误**。每对需一强一弱两腿，**两腿落在同一组（同强或同弱）的对会被排除**（如 EUR 与 AUD 同处强组时，EUR_AUD 即落选——而非「EUR 强、AUD 弱」时出局，后者反而是可交易形态）。故开启 `C2_EXEC_FULL_SCAN` **确实**会改变老对交易，**L2 归因仍需要**——与 spec [§W4 L120](./C2_DEVELOPMENT_SPEC_v2_20261231.md) 一致。该错误声明亦出现在 commit `1e7c20c` 与代码注释中，已在 `1ba62d3` 一并订正。
 - **未完成项**均为**数据/运行期依赖**或**明确归属后续阶段**（P0 分支判定、P3 离线回放、P3.5·W5 校准、P4–P6 上线），不在本轮代码交付范围内（见 §6）。
 - **代码层验收**：全套件（忽略既存收集错误的 `test_risk_control.py`）**32 failed / 578 passed**，与基线失败集**完全一致**，零新增回归（第二轮复审后 +1 测试）。
 
@@ -62,7 +62,7 @@
   - 开关关 → `EXEC_PAIRS` 逐位（基线）；
   - 开关开 + 全扫描关 → `(Top 3×3 ∩ EXEC_PAIRS) ∪ C2_EXEC_EXTRA`，仍受 `MIN_STRENGTH_GAP` 逐对闸门；
   - 开关开 + 全扫描开 → `EXEC_PAIRS`（W4 有意放宽）；空 Top-3×3 → 回退全部 `EXEC_PAIRS`（两路一致）。
-  - NZD/CAD canary 说明：Top-3×3 只对原 6 币排名，含 NZD/CAD 的对（如 `EUR_NZD`）**加进 `C2_EXEC_EXTRA` 后即可在正常周期交易**——"top" 取数名单与可执行集合两处均并入，缺一不可。
+  - NZD/CAD canary 说明：Top-3×3 只对原 6 币排名，含 NZD/CAD 的对（如 `EUR_NZD`）**加进 `C2_EXEC_EXTRA` 后即可在正常周期交易**——"top" 取数名单与可执行集合两处均并入，缺一不可。⚠️ **同时须开 `C2_CCY8_ENABLED=1`**：只设 `C2_EXEC_EXTRA` 时 NZD/CAD 拿不到强弱分，该对没有 strength gap，仍无法交易。
 - **POSITION_PAIRS 运行期并入**（`_owned_position_pairs`，`cd654db`）：`main()` 起始处读一次账户 OpenTrades，把**本 bot 拥有**的未平仓标的映射回内部对并入 `POSITION_PAIRS`——回滚 canary 后其仓位仍受 trailing / time-expiry 管理。
 - **关键改造**：Step 7 白名单硬 `continue` 改为 `_exec_pair` 打标（不可执行对照常打分/审计）；`rank_candidates` 后经 `_drop_non_executable` 立即移除并记 `NOT_EXECUTABLE`（在持续期闸门/收敛/仲裁/轮换之前）；quick-flip / direction-flip / pyramiding / `_pending_flips` / `held_scores` 全部 `and _exec_pair` 门控；`NOT_EXECUTABLE` 行从 C1 `entry_supply_blocked` 排除。
 - **整轮耗时**：`main()` 末尾记 `⏱️ CYCLE TIME`（`e48ce4b`，spec §W6 L86）。
