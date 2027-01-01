@@ -1,3 +1,6 @@
+# 手工脚本（交互式），非 pytest 测试：导入期即 input() 阻塞，故改名 check_*.py 移出
+# pytest 采集范围（原先叫 test_bot_logic.py，会被裸跑 pytest 收集）。
+# 注意：交互命令 'C' 会真实平掉 OANDA 账户上的全部持仓/挂单。
 import json
 from datetime import datetime
 

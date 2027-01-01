@@ -1,3 +1,6 @@
+# 手工脚本，非 pytest 测试：运行时会写入并删除仓库根的 tracked 文件 signal.json，
+# 故改名 check_*.py 移出 pytest 采集范围（原先叫 test_bot_logic_auto.py，裸跑
+# pytest 会在导入期把它删掉）。
 import json, os, time
 
 SIGNAL_FILE = "signal.json"
