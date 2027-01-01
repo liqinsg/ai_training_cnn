@@ -23,3 +23,9 @@ pandas-ta==0.4.71b0
 pandas-ta-classic==0.6.52
 scikit-learn==1.9.1
 xgboost==3.3.0
+
+# C2 W7: 28-pair cross-sectional strength shared core (observation layer).
+# `strength/` exists only on gemini_ai@v20261206, so pin to that commit and
+# install the subdirectory (non-editable) — a local editable install pointing
+# at a checkout without `strength/` silently disables the observation layer.
+currency-strength @ git+https://github.com/liqinsg/gemini_ai.git@391dee17e8439f8d45697e402419915be23d3c9e#subdirectory=currency_strength
