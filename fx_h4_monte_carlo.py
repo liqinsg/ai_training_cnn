@@ -82,15 +82,23 @@ if forex_market_closed():
 # ==========================================
 def fetch_h4_data(pair: str) -> pd.DataFrame:
     # OANDA 名（EUR_USD）→ yfinance 符号（EURUSD=X），否则 yf.download 拉不到数据。
+    # multi_level_index=False：yfinance 默认返回两级列（(Close, EURUSD=X)），
+    # 会让 df[["Open", ...]] / .resample(...).agg(...) 报 KeyError/TypeError。
     symbol = to_mc_key(pair)
     try:
-        df = yf.download(symbol, period="30d", interval="4h", progress=False)
+        df = yf.download(
+            symbol, period="30d", interval="4h", progress=False,
+            multi_level_index=False,
+        )
         if len(df) >= LOOKBACK_H4:
             return df[["Open", "High", "Low", "Close"]].dropna()
     except Exception:
         pass
     try:
-        df = yf.download(symbol, period="60d", interval="1h", progress=False)
+        df = yf.download(
+            symbol, period="60d", interval="1h", progress=False,
+            multi_level_index=False,
+        )
         if df.empty:
             return pd.DataFrame()
         return (
