@@ -44,8 +44,70 @@ def test_raw_df_shape_sorted_index():
     assert df is not None
     assert list(df.columns) == ["Open", "High", "Low", "Close", "Volume"]
     assert df.index.is_monotonic_increasing
-    # 无 look-ahead：最后一根的收盘时间不超过 as-of。
-    assert df.index[-1].to_pydatetime() <= AS_OF + timedelta(minutes=30)
+    # 无 look-ahead：每根都在 as-of 前已收盘（M15 周期 15 分钟）。
+    assert df.index[-1].to_pydatetime() + timedelta(minutes=15) <= AS_OF
+
+
+# ── 无 look-ahead：跨 as-of 的 bar 必须被丢弃 ──────────────────────────────
+def _c(t, complete=True):
+    return {"time": t, "mid": {"o": "1", "h": "1", "l": "1", "c": "1"}, "complete": complete}
+
+
+def test_mock_candles_use_open_time_and_close_at_end():
+    end = datetime(2026, 12, 31, 0, tzinfo=timezone.utc)
+    cands = rp._mock_candles("EUR_USD", "H4", 3, end)
+    # 开始时间语义：末根 open = end - 240min（收于 end）。
+    assert rp._parse_dt(cands[-1]["time"]) + timedelta(minutes=240) == end
+    assert all(rp._parse_dt(c["time"]) + timedelta(minutes=240) <= end for c in cands)
+
+
+def test_drop_unfinished_h4_cross_t_dropped():
+    # 实测复现：H4 22:00 起的 bar 收于次日 02:00 > as-of 00:00 → 必须丢弃。
+    end = datetime(2026, 12, 31, 0, tzinfo=timezone.utc)
+    cands = [
+        _c("2026-12-30T14:00:00.000000000Z"),
+        _c("2026-12-30T18:00:00.000000000Z"),
+        _c("2026-12-30T22:00:00.000000000Z"),
+    ]
+    kept = rp._drop_unfinished(cands, "H4", end)
+    assert [c["time"] for c in kept] == [
+        "2026-12-30T14:00:00.000000000Z",
+        "2026-12-30T18:00:00.000000000Z",
+    ]
+
+
+def test_drop_unfinished_h4_boundary_kept():
+    # 收于 02:00 的 H4 bar 对 as-of 04:00 是合法的已收盘 bar。
+    end = datetime(2026, 12, 31, 4, tzinfo=timezone.utc)
+    assert len(rp._drop_unfinished([_c("2026-12-30T22:00:00.000000000Z")], "H4", end)) == 1
+
+
+def test_drop_unfinished_m15_close_exactly_at_end_kept():
+    # M15 23:45 收于 00:00 == as-of → 保留（无未来信息）。
+    end = datetime(2026, 12, 31, 0, tzinfo=timezone.utc)
+    assert len(rp._drop_unfinished([_c("2026-12-30T23:45:00.000000000Z")], "M15", end)) == 1
+
+
+def test_drop_unfinished_drops_incomplete():
+    end = datetime(2026, 12, 31, 0, tzinfo=timezone.utc)
+    assert rp._drop_unfinished([_c("2026-12-30T18:00:00.000000000Z", complete=False)], "H4", end) == []
+
+
+def test_drop_unfinished_unknown_granularity_passthrough():
+    end = datetime(2026, 12, 31, 0, tzinfo=timezone.utc)
+    assert len(rp._drop_unfinished([_c("2026-12-30T22:00:00.000000000Z")], "XXX", end)) == 1
+
+
+# ── 休市去重：无新收盘 bar 的 as-of 点跳过 ─────────────────────────────────
+def test_run_skips_repeated_closed_market_points(monkeypatch):
+    # 休市 → 参考 H4 冻结 → 4 个点只保留首点。
+    monkeypatch.setattr(rp, "_market_sig", lambda prov, end, ref="EUR_USD", gran="H4":
+                        "2026-12-30T18:00:00.000000000Z")
+    start = datetime(2026, 12, 31, 0, tzinfo=timezone.utc)
+    end = datetime(2026, 12, 31, 12, tzinfo=timezone.utc)
+    recs, summary = rp.run(start, end, 4, "mock", None, universe=["EUR_USD"])
+    assert summary["skipped_closed_points"] == 3
+    assert summary["n_records"] == len(recs) == 1
 
 
 def test_raw_df_empty_on_garbage():

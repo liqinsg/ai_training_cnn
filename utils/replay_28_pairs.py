@@ -102,16 +102,58 @@ def _eval_universe() -> List[str]:
 # ─────────────────────────────────────────────────────────────────────────────
 # 行情提供者（OANDA 只读历史 / mock 合成）
 # ─────────────────────────────────────────────────────────────────────────────
+# OANDA 按 K 线**开始时间**截取 ``to``：跨过 as-of 的那根会带最终收盘价返回
+# （实测 end=2026-12-31T00:00Z 时 H4 返回 22:00 起、02:00 才收盘的 bar，且
+# ``complete=True``）→ **look-ahead**。H4 对齐在 02/06/10/14/18/22 UTC，本回放的
+# 4h 步进（00/04/08…）每点会多看 2 小时；H4 又是强弱里权重最大的一档（3/7.5）。
+# 故必须按 ``开始时间 + 周期 <= end`` 过滤，只留 as-of 前**已收盘**的 bar。
+_GRAN_MINUTES = {
+    "M15": 15, "M30": 30, "H1": 60, "H4": 240,
+    "H6": 360, "H8": 480, "H12": 720, "D": 1440, "W": 10080,
+}
+
+
+def _parse_dt(s: str) -> datetime:
+    """OANDA 时间戳（可含纳秒 + ``Z``）→ tz-aware ``datetime``。"""
+    return pd.to_datetime(s, utc=True).to_pydatetime()
+
+
+def _drop_unfinished(candles: List[dict], granularity: str, end: datetime) -> List[dict]:
+    """只保留 ``开始时间 + 周期 <= end`` 的已收盘 bar（无 look-ahead）。
+
+    快于 as-of 的最后一根（如 M15 23:45，收盘正好 00:00）保留；跨过 as-of 的
+    （如 H4 22:00，收盘 02:00）丢弃。未知周期则退回 ``complete`` 过滤。
+    """
+    period = _GRAN_MINUTES.get(granularity)
+    out: List[dict] = []
+    for c in candles or []:
+        if not c.get("complete", True):
+            continue
+        if period is None:
+            out.append(c)
+            continue
+        try:
+            start = _parse_dt(c["time"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if start + timedelta(minutes=period) <= end:
+            out.append(c)
+    return out
+
+
 def _fetch_oanda(instrument: str, granularity: str, count: int, end: datetime) -> List[dict]:
-    """只读历史 K 线，截止 ``end``（不含正在成型的最后一根 → 无 look-ahead）。"""
+    """只读历史 K 线，仅保留截止 ``end`` 已收盘的 bar（跨 as-of 者丢弃）。"""
     from utils.trading_core import get_candles
 
-    candles = get_candles(instrument, granularity, count, end=end)
-    return [c for c in (candles or []) if c.get("complete", True)]
+    return _drop_unfinished(get_candles(instrument, granularity, count, end=end), granularity, end)
 
 
 def _mock_candles(instrument: str, granularity: str, count: int, end: datetime) -> List[dict]:
-    """确定性合成行情（离线自测用；种子取自 instrument+granularity，可复现）。"""
+    """确定性合成行情（离线自测用；种子取自 instrument+granularity，可复现）。
+
+    ``time`` 用**开始时间**语义（与 OANDA 一致）：末根开于 ``end - 周期``、收于
+    ``end`` → 全部为 as-of 前已收盘的 bar，不制造 look-ahead。
+    """
     import numpy as np
 
     steps = {"M15": 15, "M30": 30, "H1": 60, "H4": 240, "D": 1440}
@@ -128,7 +170,8 @@ def _mock_candles(instrument: str, granularity: str, count: int, end: datetime) 
         low = min(o, close) - abs(rng.normal(0, 0.0005))
         out.append(
             {
-                "time": (t0 + timedelta(minutes=minutes * (i + 1))).isoformat(),
+                # 开始时间；末根 opens at end-step（closes at end）。
+                "time": (t0 + timedelta(minutes=minutes * i)).isoformat(),
                 "mid": {"o": f"{o:.5f}", "h": f"{h:.5f}", "l": f"{low:.5f}", "c": f"{close:.5f}"},
                 "volume": 100,
                 "complete": True,
@@ -380,7 +423,7 @@ def render_report(
     L.append(f"- 窗口：`{window[0]}` → `{window[1]}`")
     L.append(f"- 数据源：`{provider}`（oanda=只读历史 K 线；mock=合成自测）")
     L.append(f"- XGB/MC 注入：`{signals_path or '（未提供 → 走 bot missing 默认）'}`")
-    L.append(f"- 口径：{'**PARTIAL (X/M synthetic — 仅管道自测，不用于 W5 定除数)**' if partial else '**FULL (X/M 已注入)**'}")
+    L.append(f"- 口径：{'**PARTIAL（X/M 合成 → `FINAL` / 达标率不可用；`gap_raw` 有效）**' if partial else '**FULL（X/M 已注入）**'}")
     if consensus_off:
         L.append("- 门控：**OBSERVATION（`REQUIRE_DIRECTION_CONSENSUS=False`，逐对方向取 gap 符号）**"
                  " —— 仅为取得 28 对分量分布，**非实盘 gate**；FINAL/PASS 仍用真实权重与 `MIN_CONVICTION`。")
@@ -390,6 +433,7 @@ def render_report(
     L.append("## 1. Coverage")
     L.append(f"- 记录数 `{summary['n_records']}` | `gap != None` `{summary['coverage_n']}`"
              f"（`{summary['coverage_pct']}%`）| 成功打分 `{summary['scored_n']}`")
+    L.append(f"- 跳过休市 / 无新收盘 bar 的 as-of 点：`{summary.get('skipped_closed_points', 0)}`")
     L.append("")
     L.append("## 2. gap_raw 分布（**供 P3.5 / W5 定 S 除数**）")
     L.append(f"  原始： {summary['gap_raw']}")
@@ -417,9 +461,12 @@ def render_report(
     L.append("")
     L.append("## 6. 说明")
     L.append("- 只读回放：不连交易接口、不下单、不写状态；坏点跳过。")
-    L.append("- 无 look-ahead：只取截止 as-of 时刻的已收盘 K 线。")
-    L.append("- `gap_raw` **与 X/M 无关**（纯 `build_strength_matrix` + `strength_gap`），"
-             "故 PARTIAL 口径下该分布**仍可直接喂 P3.5 / W5 定 S 除数**；仅 `FINAL` 需真实 X/M。")
+    L.append("- 无 look-ahead：只取**开始时间 + 周期 <= as-of** 的已收盘 bar；跨过 as-of 的 bar"
+             "（如 H4 22:00 收于 02:00）被丢弃。")
+    L.append("- `gap_raw` **与 X/M 无关**（纯 `build_strength_matrix` + `strength_gap`）→"
+             " **可用于 P3.5 / W5 定 S 除数**。")
+    L.append("- ⚠️ `FINAL` / 达标率在 PARTIAL 口径下**失真**：合成 X ≈ `0.3·S + 0.3·R` 与强弱分"
+             "高度相关，等于把强弱分再算一遍 → **不可用于 `MIN_CONVICTION` 校准**（需按 as-of 注入真实 X/M）。")
     L.append("- 任务书 §1.1-4 的 `alignment`（三态投委会一致性）非 `calc_weighted_score` 返回项，"
              "**不重复实现**（红线：禁第三份强弱实现）；如需，另接 bot 投票日志。")
     L.append("- 与任务书 §1.1 产出物对齐；原始数据见同名 `.json`。")
@@ -432,6 +479,16 @@ def render_report(
 def _parse_ts(s: str) -> datetime:
     dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _market_sig(provider: "CandleProvider", end: datetime, ref: str = "EUR_USD", gran: str = "H4"):
+    """as-of 时点最新**已收盘** H4 bar 的开始时间（休市则冻结不变）。
+
+    用 ``H4`` 作参考：它是强弱里权重最大的一档。休市 / 假期无新 bar → 与上一
+    as-of 相同 → 调用方跳过该点，避免重复样本撑大分布。
+    """
+    candles = provider.bind(end)(ref, gran, 2)
+    return candles[-1]["time"] if candles else None
 
 
 def run(
@@ -449,9 +506,20 @@ def run(
         _load_bot().REQUIRE_DIRECTION_CONSENSUS = False
     provider = CandleProvider(provider_kind)
     all_records: List[Dict[str, Any]] = []
+    skipped = 0
+    last_sig = None
+    has_prev = False
     for as_of in _steps(window_start, window_end, step_hours):
+        sig = _market_sig(provider, as_of)
+        if has_prev and sig is not None and sig == last_sig:
+            skipped += 1  # 无新收盘 bar（休市 / 假期）→ 跳过重复样本
+            continue
+        if sig is not None:
+            last_sig, has_prev = sig, True
         all_records.extend(replay_as_of(as_of, provider, signals, universe))
-    return all_records, summarize(all_records)
+    summary = summarize(all_records)
+    summary["skipped_closed_points"] = skipped
+    return all_records, summary
 
 
 def main() -> int:

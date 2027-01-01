@@ -158,6 +158,10 @@ def get_dominance_normalizer(pair: str) -> Optional[float]:
 def get_pair_momentum(instrument: str, granularity: str) -> Optional[float]:
     needed = STRENGTH_SLOW_LOOKBACK + STRENGTH_ATR_PERIOD + 5
     candles = get_candles(instrument, granularity, needed)
+    # 只用「已收盘」bar：实盘 OANDA 会把正在形成的那根以 complete=False 返回，
+    # 吃它等于用一个尚未定稿的收盘价算强弱（closes[-1]）。丢弃后与 P3 回放口径
+    # 一致（回放只喂 as-of 前已收盘的 bar），回放定的 S 除数才能直接用于实盘。
+    candles = [c for c in candles if c.get("complete", True)]
     if len(candles) < STRENGTH_SLOW_LOOKBACK + 1:
         return None
 
