@@ -45,9 +45,10 @@ DIAG_RE = re.compile(
     r"sensitive=(?P<sensitive>True|False) would_flip=(?P<flip>True|False)"
 )
 
-# Outcome markers the bot logs for a candidate, in the order they appear.
-# First match wins, so the sequence matters: "passed the trend filter" is a
-# meaningful middle state and must be tested before the rejection patterns.
+# Outcome markers the bot logs for a candidate. The last marker before the next
+# DIAG row wins (a candidate advances QUALIFIED → EXECUTED), so within a single
+# line the tuple order still matters: "passed the trend filter" is a meaningful
+# middle state and must be tested before the rejection patterns.
 OUTCOME_PATTERNS: Sequence[Tuple[str, re.Pattern]] = (
     ("executed", re.compile(r"EXECUTED\s+(?P<pair>\S+)\s+(?P<dir>BUY|SELL)")),
     ("qualified", re.compile(r": gap=[\d.]+ [≥>]=? [\d.]+ — QUALIFIED")),
@@ -138,9 +139,11 @@ def parse_file(path: str, keep_unknown: bool = False) -> Tuple[List[DiagRow], in
     current: Optional[DiagRow] = None
     for lineno, line in enumerate(lines, 1):
         if "SLOPE DIAG" not in line:
-            # Outcome attribution: the first outcome marker after a DIAG row
-            # belongs to that candidate (the bot handles one pair at a time).
-            if current is not None and current.outcome is None:
+            # Outcome attribution: outcome markers logged after a DIAG row belong
+            # to that candidate (the bot handles one pair at a time). Keep the
+            # last marker so a candidate that advances QUALIFIED → EXECUTED is
+            # attributed to its terminal state, not its first intermediate one.
+            if current is not None:
                 for name, pattern in OUTCOME_PATTERNS:
                     if pattern.search(line):
                         current.outcome = name
