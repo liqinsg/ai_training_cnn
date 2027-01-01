@@ -47,6 +47,11 @@ try:
 except ImportError:  # allows offline self-test without the SDK
     oandapyV20 = None
 
+# 28 对 universe 的单一事实来源：forex_pairs.json 的 EVAL_UNIVERSE
+# （经 config_bot 暴露）。本模块不再内联第二份清单 ——
+# 见 docs/C2/C2_DEVELOPMENT_SPEC_v2_20261231.md §W7 与开发计划 §8「禁止第三份」。
+from config_bot import EVAL_UNIVERSE as UNIVERSE
+
 
 class SW:
     CLOSED_BARS_ONLY = False
@@ -75,14 +80,7 @@ MIN_TRADES_PER_WINDOW = 20   # P4: ignore windows with fewer trades
 BAR_CLOSE_TOLERANCE_SEC = 120  # P8: how long after a bar close we still consider it "just closed"
 TF_TO_OANDA = {"M15": "M15", "M30": "M30", "H1": "H1", "H4": "H4", "D1": "D"}
 
-UNIVERSE = [
-    "EUR_USD", "GBP_USD", "USD_JPY", "USD_CHF", "AUD_USD", "NZD_USD", "USD_CAD",
-    "EUR_GBP", "EUR_JPY", "EUR_AUD", "EUR_CHF", "EUR_CAD", "EUR_NZD",
-    "GBP_JPY", "GBP_AUD", "GBP_CHF", "GBP_CAD", "GBP_NZD",
-    "AUD_JPY", "AUD_CHF", "AUD_CAD", "AUD_NZD",
-    "NZD_JPY", "NZD_CHF", "NZD_CAD",
-    "CAD_JPY", "CAD_CHF", "CHF_JPY",
-]
+# UNIVERSE 由顶部 `from config_bot import EVAL_UNIVERSE` 提供（单一事实来源）。
 
 _LOW = {"primary": "H1", "confirm": ["H4", "D1"], "weights": {"M30": 0.2, "H1": 0.3, "H4": 0.5}}
 _HIGH = {"primary": "H4", "confirm": ["D1", "H1"], "weights": {"H1": 0.2, "H4": 0.5, "D1": 0.3}}
