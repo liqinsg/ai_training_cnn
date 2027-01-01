@@ -1553,12 +1553,26 @@ log.info(
 # skips it entirely — no compute, no logs.
 D_GATE_EMA_FAST = cfg_bot("D_GATE_EMA_FAST", 20)
 D_GATE_EMA_SLOW = cfg_bot("D_GATE_EMA_SLOW", 50)
+
+
+def derive_confirm_bars(label, fallback=2):
+    """Parse a D_GATE_CONFIRM label into a confirm-bar count.
+
+    "2H1" means "2 confirming H1 closes" → 2. Only the leading integer before
+    the timeframe suffix counts; joining every digit would turn "2H1" into 21
+    and silently require 21 confirming bars (surfaced as Tail(21) in the DIAG).
+    """
+    try:
+        return int(str(label).strip().lower().split("h")[0])
+    except (TypeError, ValueError):
+        return fallback
+
+
 # D_GATE_CONFIRM is a human label like "2H1" → 2 consecutive H1 closes.
 # Fall back to the legacy numeric D_GATE_CONFIRM_BARS key when absent.
-try:
-    D_GATE_CONFIRM_BARS = int(str(D_GATE_CONFIRM).strip().lower().split("h")[0])
-except (TypeError, ValueError):
-    D_GATE_CONFIRM_BARS = cfg_bot("D_GATE_CONFIRM_BARS", 2)
+D_GATE_CONFIRM_BARS = derive_confirm_bars(
+    D_GATE_CONFIRM, cfg_bot("D_GATE_CONFIRM_BARS", 2)
+)
 # D_GATE_BUFFER_PCT is in percent (0.15) → convert to a fraction (0.0015).
 D_GATE_MIN_BUFFER_PCT = D_GATE_BUFFER_PCT / 100.0
 D_GATE_DIRECTIONS: dict[str, str] = {}  # populated in main(), keyed by yahoo pair

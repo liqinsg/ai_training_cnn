@@ -12,6 +12,7 @@ No network, no OANDA calls, no orders.
 Run:  python -m pytest tests/test_unified_profiles.py -q
 """
 
+import ast
 import importlib
 from pathlib import Path
 
@@ -113,15 +114,33 @@ def test_d_gate_confirm_bars_parses_to_two_not_twenty_one(cb, pid):
 
 
 def test_bot_derives_confirm_bars_from_the_label_not_from_all_digits():
-    """D_GATE_CONFIRM_BARS is derived by the bot, not emitted by build_profile_cfg."""
-    src = _src()
-    assert (
-        'D_GATE_CONFIRM_BARS = int(str(D_GATE_CONFIRM).strip().lower().split("h")[0])'
-        in src
-    ), (
-        "the bot must parse the '2H1' label with split('h')[0]; joining all digits "
-        "would silently require 21 confirming bars"
+    """The bot's own parser must turn '2H1' into 2, never 21.
+
+    This loads the shipped ``derive_confirm_bars`` out of the bot and exercises
+    it directly, so a regression to join-all-digits (or to inlining the parse)
+    fails here instead of only being checked as a string in the test.
+    """
+    tree = ast.parse(_src())
+    fn = next(
+        (
+            n
+            for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "derive_confirm_bars"
+        ),
+        None,
     )
+    assert fn is not None, "derive_confirm_bars not found in the bot source"
+    ns: dict = {}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(BOT), "exec"), ns)
+    derive = ns["derive_confirm_bars"]
+
+    assert derive("2H1") == 2
+    assert derive("2h1") == 2
+    assert derive(" 2H1 ") == 2
+    assert derive("4H1") == 4
+    # Missing / unparseable labels fall back, never crash at import time.
+    assert derive(None, 7) == 7
+    assert derive("", 5) == 5
 
 
 # ── 4) Bot wiring ────────────────────────────────────────────────────────────
