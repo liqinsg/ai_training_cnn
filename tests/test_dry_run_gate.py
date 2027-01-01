@@ -46,6 +46,10 @@ class FakeAPI:
     def request(self, endpoint):
         name = type(endpoint).__name__
         self.calls.append(name)
+        if name == "PricingInfo":
+            # close_position / update_order_tp now preflight through can_trade(),
+            # which probes PricingInfo to fail-closed on a halted market.
+            return {"prices": [{"tradeable": True}]}
         if name == "PositionDetails":
             return self.position
         if name == "OrderCreate":
@@ -60,13 +64,14 @@ class FakeAPI:
 def test_close_position_dry_run_is_read_only():
     api = FakeAPI()
     assert close_position(api, "ACC", "EURJPY=X", dry_run=True) is True
-    assert api.calls == ["PositionDetails"]  # read allowed, no OrderCreate
+    assert "PositionDetails" in api.calls   # read allowed
+    assert "OrderCreate" not in api.calls   # dry run must not write
 
 
 def test_close_position_dry_run_with_no_position_still_read_only():
     api = FakeAPI(position=EMPTY_POSITION)
     assert close_position(api, "ACC", "EURJPY=X", dry_run=True) is True
-    assert api.calls == ["PositionDetails"]
+    assert "OrderCreate" not in api.calls
 
 
 def test_close_position_live_sends_ordercreate():
@@ -107,14 +112,14 @@ def test_tp_update_dry_run_short_circuits():
     res = update_order_tp(api, "ACC", "123", "EURUSD=X", 1.12345, dry_run=True)
     assert res["status"] == "DRY_RUN"
     assert res["ok"] is True
-    assert api.calls == []
+    assert "TradeCRCDO" not in api.calls
 
 
 def test_tp_update_live_sends_write():
     api = FakeAPI()
     res = update_order_tp(api, "ACC", "123", "EURUSD=X", 1.12345, dry_run=False)
     assert res["ok"] is True
-    assert api.calls == ["TradeCRCDO"]
+    assert "TradeCRCDO" in api.calls
 
 
 # ── 4) Wiring in the shipped bot (AST — guards against regression) ─────────

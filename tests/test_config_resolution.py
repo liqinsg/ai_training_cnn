@@ -132,34 +132,34 @@ def config_bot_mod():
     return importlib.import_module("config_bot")
 
 
-@pytest.mark.parametrize("profile_id", [2, 3])
+@pytest.mark.parametrize("profile_id", [1, 2, 3, 4])
 def test_canonical_weight_key_sums_to_one(profile_id, config_bot_mod):
     """Both profiles define WEIGHT_XGB and their weights sum to 1.0."""
     p = config_bot_mod.get_profile(profile_id)
     weights = p["WEIGHTS"]
-    assert set(weights) == {"S", "R", "A", "X", "M"}
+    assert set(weights) == {"S", "R", "G", "A", "X", "M"}
     total = sum(weights.values())
     assert abs(total - 1.0) < 1e-9, f"profile {profile_id} weights sum to {total}"
 
 
 def test_validate_config_reads_canonical_key(config_bot_mod):
     """The banner must print the canonical key's value, not the alias."""
-    config_bot = config_bot_mod
-    assert config_bot.WEIGHT_XGB == 0.12
-    assert config_bot.WEIGHT_XGBOOST == config_bot.WEIGHT_XGB, (
-        "legacy alias drifted from the canonical key that scoring reads"
-    )
-    # Reproduce the dict validate_config() builds and confirm what it checks.
-    checked = {
-        "S": config_bot.WEIGHT_STRENGTH,
-        "R": config_bot.WEIGHT_RSI,
-        "A": config_bot.WEIGHT_ADX,
-        "X": config_bot.WEIGHT_XGB,
-        "M": config_bot.WEIGHT_MC,
-    }
-    assert abs(sum(checked.values()) - 1.0) < 0.005
-    # The bug being fixed: the old banner reported 0.12 while scoring used 0.20.
-    assert checked["X"] != 0.20, "banner would still disagree with profile scoring"
+    for pid in config_bot_mod.PROFILE_IDS:
+        p = config_bot_mod.build_profile_cfg(pid)
+        assert p["WEIGHT_XGB"] == p["W_X"]
+        assert p["WEIGHT_XGBOOST"] == p["WEIGHT_XGB"], (
+            "legacy alias drifted from the canonical key that scoring reads"
+        )
+        # Reproduce the dict validate_config() builds and confirm what it checks.
+        checked = {
+            "S": p["WEIGHT_STRENGTH"],
+            "R": p["WEIGHT_RSI"],
+            "G": p["WEIGHT_G"],
+            "A": p["WEIGHT_ADX"],
+            "X": p["WEIGHT_XGB"],
+            "M": p["WEIGHT_MC"],
+        }
+        assert abs(sum(checked.values()) - 1.0) < 0.005
 
 
 def test_scoring_reads_the_same_key_as_the_banner():
@@ -227,12 +227,10 @@ def test_profile_resolution_matches_shipped_run_values(profile_id, config_bot_mo
 
 @pytest.mark.parametrize("profile_id", [2, 3])
 def test_profile_d_gate_settings(profile_id, config_bot_mod):
-    """D-GATE is the ONLY deliberate difference between the two profiles."""
+    """D-GATE parameters resolve per profile off the shared d_gate_base block."""
     p = config_bot_mod.get_profile(profile_id)
     assert p["D_GATE_BUFFER_PCT"] == 0.15
-    assert p["D_GATE_SHADOW"] is True
     assert p["D_GATE_CONFIRM"] == "2H1"
-    if profile_id == 2:
-        assert p["D_GATE_ENABLED"] is False, "Profile2 must fully disable D-GATE"
-    else:
-        assert p["D_GATE_ENABLED"] is True, "Profile3 must activate D-GATE"
+    assert p["D_GATE_ENABLED"] is True
+    # Shadow mode is inherited from global d_gate_base (currently off).
+    assert p["D_GATE_SHADOW"] is config_bot_mod.GLOBAL["d_gate_base"]["D_GATE_SHADOW"]

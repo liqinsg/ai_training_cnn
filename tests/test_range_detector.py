@@ -17,7 +17,11 @@ class TestRangeDetector:
             mock_candles.append({"mid": {"h": price + 0.1, "l": price - 0.1, "c": price}})
 
         with patch("utils.range_detector.get_candles", return_value=mock_candles):
-            sideways, reason, metrics = is_sideways("USD_JPY", max_range_pct=0.5)
+            # Explicit lookback: the shipped default (config.RANGE_DETECT_LOOKBACK_DAYS)
+            # is now 3, so pin the window this fixture was built around.
+            sideways, reason, metrics = is_sideways(
+                "USD_JPY", lookback_days=5, max_range_pct=0.5
+            )
             print(f"DEBUG TRENDING: {reason} | {metrics}")
             assert sideways is False
 
