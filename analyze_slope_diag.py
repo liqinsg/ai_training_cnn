@@ -56,15 +56,22 @@ QUALIFIED_RE = re.compile(r"📈\s+(?P<pair>\S+):\s+gap=")
 # DIAG row by pair + direction, never by position.
 EXECUTED_RE = re.compile(r"EXECUTED\s+(?P<pair>\S+)\s+(?P<dir>BUY|SELL)")
 
+# SKIP DUPLICATE has two shapes: the one logged inside the candidate loop
+# ("⏭️ <pair>: owned position already open — SKIP DUPLICATE") and the one logged
+# from the arbitration loop ("⏭️ <pair> (<oanda>): already open / selected in
+# this run — SKIP DUPLICATE"). The latter runs after every candidate has been
+# scored, so it has to be matched by pair, never by position.
+DUPLICATE_RE = re.compile(r"⏭️ (?P<pair>\S+?)(?: \([^)]*\))?: .*SKIP DUPLICATE")
+
 # Outcome markers logged inside a candidate's block, after its DIAG row. The
-# last marker before the block ends wins (a candidate advances QUALIFIED →
-# rejected/skipped). EXECUTED is deliberately absent: it is matched by pair
-# below, because the bot logs it from a separate execution loop.
+# last marker before the block ends wins. Only the trend filter qualifies:
+# scoring runs *before* the trend stage, so a pair that never produced a DIAG
+# row cannot own a "REASON: FINAL < MIN_CONVICTION" line, and "MAX_OPEN reached"
+# is logged before the candidate loop even starts. EXECUTED and SKIP DUPLICATE
+# are deliberately absent: both come from later loops and are matched by pair.
 OUTCOME_PATTERNS: Sequence[Tuple[str, re.Pattern]] = (
-    ("rejected_score", re.compile(r"REASON: FINAL .*< MIN_CONVICTION")),
     ("skipped_trend", re.compile(r"SKIP (?:BUY|SELL): .*TREND MISALIGNED")),
     ("skipped_weekly", re.compile(r"SKIP (?:BUY|SELL): .*COUNTER-TREND")),
-    ("skipped_other", re.compile(r"SKIP DUPLICATE|MAX_OPEN reached|already open")),
 )
 
 
@@ -206,14 +213,30 @@ def parse_file(path: str, keep_unknown: bool = False) -> Tuple[List[DiagRow], in
     # EXECUTED is logged from a separate execution loop, often after other
     # candidates' rows, so it cannot be attributed by position. Match it to its
     # DIAG row by pair + direction instead.
-    executed = {
-        (em.group("pair"), em.group("dir"))
-        for em in (EXECUTED_RE.search(line) for line in lines)
-        if em is not None
-    }
+    executed = set()
+    for line in lines:
+        em = EXECUTED_RE.search(line)
+        if em is None:
+            continue
+        # A pyramid add-on that failed still prints "PYRAMID EXECUTED ...
+        # status=ERROR"; that is not a fill for the candidate.
+        if "PYRAMID" in line and "status=OK" not in line:
+            continue
+        executed.add((em.group("pair"), em.group("dir")))
     for row in rows:
         if row.pair is not None and (row.pair, row.direction) in executed:
             row.outcome = "executed"
+
+    # SKIP DUPLICATE is logged from a later loop too (arbitration), so match it by
+    # pair. It never overrides a fill: an executed candidate was not skipped.
+    duplicated = {
+        dm.group("pair")
+        for dm in (DUPLICATE_RE.search(line) for line in lines)
+        if dm is not None
+    }
+    for row in rows:
+        if row.pair in duplicated and row.outcome != "executed":
+            row.outcome = "skipped_other"
 
     return rows, len(lines) + malformed
 

@@ -85,9 +85,37 @@ def executed_line(pair, direction, sl=1.0, tp=2.0):
     )
 
 
+def pyramid_line(pair, status, direction="SELL", add_on=5):
+    """The pyramid add-on line: "PYRAMID EXECUTED" whatever the broker said."""
+    return (
+        f"2026-10-02 07:21:26,325 [INFO] 🔺 PYRAMID EXECUTED {pair} {direction} "
+        f"+{add_on} | TradeID=7 status={status}"
+    )
+
+
+def duplicate_in_loop(pair):
+    """SKIP DUPLICATE logged inside the candidate loop, right after the DIAG."""
+    return (
+        f"2026-10-02 07:21:26,400 [INFO] ⏭️ {pair}: owned position already "
+        f"open — SKIP DUPLICATE"
+    )
+
+
+def duplicate_at_arbitration(pair, oanda=None):
+    """SKIP DUPLICATE logged from the arbitration loop, after every candidate."""
+    return (
+        f"2026-10-02 07:21:26,400 [INFO] ⏭️ {pair} ({oanda or pair}): "
+        f"already open — SKIP DUPLICATE"
+    )
+
+
 SKIP_SELL_TREND = (
     "2026-10-02 07:21:26,200 [INFO] ⏭️ SKIP SELL: 15m TREND MISALIGNED — "
     "slope -0.000400 > -min_slope -0.000300"
+)
+SKIP_SELL_WEEKLY = (
+    "2026-10-02 07:21:26,200 [INFO] ⏭️ SKIP SELL: COUNTER-TREND vs WEEKLY "
+    "EMA100 — Price above 1.23456"
 )
 REJECT_SCORE = (
     "2026-10-02 07:21:26,325 [INFO] ➖ REASON: FINAL 19.70 < MIN_CONVICTION=30.00"
@@ -151,14 +179,99 @@ def test_outcome_attribution_follows_the_diag_row(logfile):
             SKIP_SELL_TREND,
             qualified_line("EUR_USD"),
             diag_line(-0.0005),
-            REJECT_SCORE,
+            SKIP_SELL_WEEKLY,
         ]
     )
     rows, _ = A.parse_file(path)
     assert rows[0].pair == "USDJPY=X"
     assert rows[0].outcome == "skipped_trend"
     assert rows[1].pair == "EUR_USD"
-    assert rows[1].outcome == "rejected_score"
+    assert rows[1].outcome == "skipped_weekly"
+
+
+def test_score_rejection_does_not_leak_onto_an_earlier_row(logfile):
+    """Scoring runs before the trend stage, so a pair rejected on score never
+    emits a DIAG row. Its "REASON" line must not be blamed on the pair above."""
+    path = logfile(
+        [
+            qualified_line("EUR_USD"),
+            diag_line(-0.0004),
+            SKIP_SELL_TREND,
+            qualified_line("GBP_USD"),
+            REJECT_SCORE,
+            "2026-10-02 07:21:26,330 [INFO] ⏭️ MAX_OPEN reached — skipping Steps 1-4",
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    assert [(r.pair, r.outcome) for r in rows] == [("EUR_USD", "skipped_trend")]
+
+
+def test_duplicate_skip_inside_the_loop_is_matched_by_pair(logfile):
+    path = logfile(
+        [
+            qualified_line("EUR_USD"),
+            diag_line(-0.0004),
+            duplicate_in_loop("EUR_USD"),
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    assert rows[0].outcome == "skipped_other"
+
+
+def test_duplicate_skip_at_arbitration_is_matched_by_pair(logfile):
+    """The arbitration loop logs SKIP DUPLICATE after every candidate's rows, so
+    positional attribution would blame the last candidate instead."""
+    path = logfile(
+        [
+            qualified_line("EUR_USD"),
+            diag_line(-0.0004),
+            qualified_line("GBP_USD"),
+            diag_line(-0.0005),
+            duplicate_at_arbitration("EUR_USD"),
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    outcomes = {r.pair: r.outcome for r in rows}
+    assert outcomes == {"EUR_USD": "skipped_other", "GBP_USD": "qualified"}
+
+
+def test_failed_pyramid_is_not_executed(logfile):
+    """A failed add-on logs "PYRAMID EXECUTED ... status=ERROR" — the candidate
+    was skipped, not filled."""
+    path = logfile(
+        [
+            qualified_line("EUR_USD"),
+            diag_line(-0.0004),
+            pyramid_line("EUR_USD", "ERROR"),
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    assert rows[0].outcome == "qualified"
+
+
+def test_successful_pyramid_counts_as_executed(logfile):
+    path = logfile(
+        [
+            qualified_line("EUR_USD"),
+            diag_line(-0.0004),
+            pyramid_line("EUR_USD", "OK"),
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    assert rows[0].outcome == "executed"
+
+
+def test_duplicate_does_not_override_an_executed_row(logfile):
+    path = logfile(
+        [
+            qualified_line("EUR_USD"),
+            diag_line(-0.0004),
+            executed_line("EUR_USD", "SELL"),
+            duplicate_at_arbitration("EUR_USD"),
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    assert rows[0].outcome == "executed"
 
 
 def test_next_candidate_does_not_overwrite_the_previous_outcome(logfile):
