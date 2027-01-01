@@ -134,7 +134,7 @@
 | **P3 · 28 对离线回放** | **未定义** | 文档明确"回放入口须先指定"，且需真实 28 对运行数据产出分数与 `gap_raw` 分布；入口未定无法忠实实现。 |
 | **P3.5 · W5 S 除数/阈值校准** | **阻塞** | 依赖 P3 的 28 对 `gap_raw` 分布（`gap_raw` 前置已随 W6 交付）；勿用旧 15 对外推。 |
 | **P4–P6 · 上线** | **运营，非代码** | demo 追加执行对、live 只读对账、live canary；各阶段回滚=清空开关。 |
-| **W7 "接入执行层前"前置** | **待办（明确后置）** | ① `currency_strength` 写入 `requirements.txt`（本地 editable 包，直写会破坏 `pip install -r`，需先确认安装方式）；② 孤儿 `UNIVERSE`（[global_portfolio_router.py](file:///home/ubuntu/projects/ai_training_cnn/global_portfolio_router.py#L78) 等）接线或删除，避免第二/三份 28 对定义漂移。二者按 spec 属"接入执行层前"闸门，非本轮验收。 |
+| **W7 "接入执行层前"前置** | **已清** | ① `currency_strength` 写入 `requirements.txt`——以 git URL 钉死 `gemini_ai@391dee1`、`#subdirectory=currency_strength`、非 editable（`0acb22b`），避免本机 editable 指向缺 `strength/` 的 checkout 时被当作空 namespace package、静默禁用观察层；② 孤儿 `UNIVERSE`（[global_portfolio_router.py](file:///home/ubuntu/projects/ai_training_cnn/global_portfolio_router.py) 等）接线到单一来源 `EVAL_UNIVERSE`（`6341ad4`），并加一致性测试。二者按 spec 属"接入执行层前"闸门，均已清。 |
 | **L2 归因** | **待运行期补** | W4 开关开、老对入选逐条说明。⚠️ 订正：`C2_EXEC_FULL_SCAN` **会**改变老对入选（Top-3×3 确实排除老对，见 §1），**与执行名单币种数无关**；原「只在含 >6 币时才改变集合」的表述有误。 |
 
 ---
@@ -175,6 +175,6 @@ python -m pytest tests/test_c2_w4_full_scan.py -q           # W4
 - 扩池只增同向敞口 → §5-2 判据（P6 起连续 ≥20 交易日）。
 - 28 对请求量 → 下单延迟/限速 → P4 记录耗时与点差。
 - XGB 模型过期走合成 X → P3/P4 前确认 `[ML-STATE]` 为 AVAILABLE。
-- 两份 28 对定义漂移 → 单一事实来源 `EVAL_UNIVERSE`；`mc_data.yml` 加一致性测试；孤儿 `global_portfolio_router.py` 待收敛。
-- 共享核副本漂移 → 单一副本（gemini_ai editable 安装）；repo 内副本已移除（`738c2f9`），备份在 `/home/ubuntu/backups/`。
+- 两份 28 对定义漂移 → 单一事实来源 `EVAL_UNIVERSE`；`mc_data.yml` 加一致性测试；孤儿 `global_portfolio_router.py` 已收敛（`6341ad4` 接线到 `EVAL_UNIVERSE`）。
+- 共享核副本漂移 → 单一副本（`gemini_ai@391dee1`，以 git URL 钉死 commit 安装、非 editable）；repo 内副本已移除（`738c2f9`），备份在 `/home/ubuntu/backups/`。
 - **下一步**：等 post-T2 数据 → P0 分支判定；指定 P3 回放入口 → 产出 `gap_raw` 分布 → W5 校准 → P4 demo（`C2_EXEC_EXTRA` 放新对；如含全扫描则开 `C2_EXEC_FULL_SCAN`，并补 L2 归因）。
