@@ -234,7 +234,7 @@ def _extract_bot_functions(*names):
         ],
         type_ignores=[],
     )
-    ns = {"pd": pd, "np": np, "logger": logging.getLogger("data-guard-test")}
+    ns = {"pd": pd, "np": np, "log": logging.getLogger("data-guard-test")}
     exec(compile(mod, str(bot), "exec"), ns)
     return ns
 
@@ -267,6 +267,8 @@ def test_evaluate_trend_and_tp_returns_gracefully_on_thin_data():
         "profile2": {"ema_period": 10, "slope_lookback": 5, "min_slope": 0.001},
     }
     ns["cfg_bot"] = lambda name, default: {"TREND_FILTER_ENABLED": True}.get(name, default)
+    ns["_opt"] = lambda name, default: default
+    ns["MIN_SLOPE_LADDER"] = (0.0003, 0.0005, 0.0007, 0.001)
     ns["SLOPE_DIAG"] = False
     ns["SLOPE_DIAG_BASELINE"] = 0.001
     ns["PROFILE_NAME"] = "profile2"
@@ -278,7 +280,7 @@ def test_evaluate_trend_and_tp_returns_gracefully_on_thin_data():
     # 需要 max(10, 5) + 1 = 16 根，这里只有 3 根
     thin = pd.DataFrame({"Close": [1.0] * 3})
     ok, tp_pips, reason = fn(
-        "profile2", "BUY", 50.0, 1.0, 0.0001, thin, None, timeframe="15m"
+        "profile2", "BUY", 50.0, 1.0, 0.0001, thin, None, 1.0, timeframe="15m"
     )
     assert ok is False
     assert tp_pips == 0.0
@@ -287,7 +289,7 @@ def test_evaluate_trend_and_tp_returns_gracefully_on_thin_data():
     # 数据充足时不再被保护层拦截（会继续走到趋势/TP 判定）
     good = pd.DataFrame({"Close": np.linspace(1.2, 1.19, 120)})
     ok2, tp2, reason2 = fn(
-        "profile2", "SELL", 50.0, 1.195, 0.0001, good, None, timeframe="15m"
+        "profile2", "SELL", 50.0, 1.195, 0.0001, good, None, 1.0, timeframe="15m"
     )
     assert "数据不足" not in reason2
 
