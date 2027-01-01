@@ -67,6 +67,13 @@ D-GATE 断言改为读 `D_GATE_ENABLED/BUFFER_PCT/SHADOW/CONFIRM` 的**现状真
 若该「`2H1`→2」的解析契约仍要保留，需先在 `config_bot` 里补出 `D_GATE_CONFIRM_BARS`，属**代码侧待办**，
 建议单独确认。）
 
+> **状态：已闭环（hotfix 第 5/6 刀）** —— 复核确认这不是代码缺口：`D_GATE_CONFIRM_BARS` **由 bot 派生**而非由
+> `config_bot.build_profile_cfg` 产出，见 [fx_trade_bot_v685.py](file:///home/ubuntu/projects/ai_training_cnn/fx_trade_bot_v685.py#L1556-L1561)
+> 的 `int(str(D_GATE_CONFIRM).strip().lower().split("h")[0])`（`2H1` → 2，缺失时回落 legacy 数值键）。测试侧已按现状
+> 重写，并补上必须的契约断言：`test_d_gate_confirm_bars_parses_to_two_not_twenty_one`（配置侧 `2H1`）+ 
+> `test_bot_derives_confirm_bars_from_the_label_not_from_all_digits`（守住 bot 源码必须用 `split("h")[0]`，
+> 防止「取全部数字」把 2 变成 21）。无需在 `config_bot` 补键。
+
 ---
 
 ## B. `tests/test_config_resolution.py` — 5 failed
