@@ -45,16 +45,33 @@ DIAG_RE = re.compile(
     r"sensitive=(?P<sensitive>True|False) would_flip=(?P<flip>True|False)"
 )
 
-# Outcome markers the bot logs for a candidate, in the order they appear.
-# First match wins, so the sequence matters: "passed the trend filter" is a
-# meaningful middle state and must be tested before the rejection patterns.
+# The bot evaluates one candidate at a time: it logs a QUALIFIED line when the
+# gap gate passes, then emits the SLOPE DIAG row during trend evaluation. The
+# DIAG line carries no pair name, so a candidate's block runs from its QUALIFIED
+# line to the next one and that line's pair is attached to the following DIAG row.
+QUALIFIED_RE = re.compile(r"📈\s+(?P<pair>\S+):\s+gap=")
+
+# Orders execute in a later loop, so an EXECUTED line can appear after other
+# candidates' rows (or after their DIAG rows). It is therefore matched to its
+# DIAG row by pair + direction, never by position.
+EXECUTED_RE = re.compile(r"EXECUTED\s+(?P<pair>\S+)\s+(?P<dir>BUY|SELL)")
+
+# SKIP DUPLICATE has two shapes: the one logged inside the candidate loop
+# ("⏭️ <pair>: owned position already open — SKIP DUPLICATE") and the one logged
+# from the arbitration loop ("⏭️ <pair> (<oanda>): already open / selected in
+# this run — SKIP DUPLICATE"). The latter runs after every candidate has been
+# scored, so it has to be matched by pair, never by position.
+DUPLICATE_RE = re.compile(r"⏭️ (?P<pair>\S+?)(?: \([^)]*\))?: .*SKIP DUPLICATE")
+
+# Outcome markers logged inside a candidate's block, after its DIAG row. The
+# last marker before the block ends wins. Only the trend filter qualifies:
+# scoring runs *before* the trend stage, so a pair that never produced a DIAG
+# row cannot own a "REASON: FINAL < MIN_CONVICTION" line, and "MAX_OPEN reached"
+# is logged before the candidate loop even starts. EXECUTED and SKIP DUPLICATE
+# are deliberately absent: both come from later loops and are matched by pair.
 OUTCOME_PATTERNS: Sequence[Tuple[str, re.Pattern]] = (
-    ("executed", re.compile(r"EXECUTED\s+(?P<pair>\S+)\s+(?P<dir>BUY|SELL)")),
-    ("qualified", re.compile(r": gap=[\d.]+ [≥>]=? [\d.]+ — QUALIFIED")),
-    ("rejected_score", re.compile(r"REASON: FINAL .*< MIN_CONVICTION")),
     ("skipped_trend", re.compile(r"SKIP (?:BUY|SELL): .*TREND MISALIGNED")),
     ("skipped_weekly", re.compile(r"SKIP (?:BUY|SELL): .*COUNTER-TREND")),
-    ("skipped_other", re.compile(r"SKIP DUPLICATE|MAX_OPEN reached|already open")),
 )
 
 
@@ -75,6 +92,9 @@ class DiagRow:
     strict: bool
     sensitive: bool
     would_flip: bool
+    # Pair carried over from the candidate's QUALIFIED line (the DIAG line itself
+    # has no pair). Used to match the later EXECUTED markers by pair + direction.
+    pair: Optional[str] = None
     outcome: Optional[str] = None
 
     @property
@@ -136,11 +156,25 @@ def parse_file(path: str, keep_unknown: bool = False) -> Tuple[List[DiagRow], in
 
     lines = text.splitlines()
     current: Optional[DiagRow] = None
+    pending_pair: Optional[str] = None
+    # Every DIAG row follows a QUALIFIED line, so a fresh candidate starts as
+    # "qualified"; later markers in the same block refine it.
+    pending_outcome: Optional[str] = None
     for lineno, line in enumerate(lines, 1):
+        qualified = QUALIFIED_RE.search(line)
+        if qualified:
+            # A new candidate starts here: close the previous block so its later
+            # lines can no longer overwrite the previous candidate's outcome, and
+            # remember this pair for the DIAG row that follows.
+            current = None
+            pending_pair = qualified.group("pair")
+            pending_outcome = "qualified"
+            continue
         if "SLOPE DIAG" not in line:
-            # Outcome attribution: the first outcome marker after a DIAG row
-            # belongs to that candidate (the bot handles one pair at a time).
-            if current is not None and current.outcome is None:
+            # Markers after a DIAG row belong to that candidate's block. The last
+            # marker wins (a candidate advances QUALIFIED → rejected/skipped),
+            # while within a single line the tuple order still matters.
+            if current is not None:
                 for name, pattern in OUTCOME_PATTERNS:
                     if pattern.search(line):
                         current.outcome = name
@@ -168,9 +202,42 @@ def parse_file(path: str, keep_unknown: bool = False) -> Tuple[List[DiagRow], in
             strict=d["strict"] == "True",
             sensitive=d["sensitive"] == "True",
             would_flip=d["flip"] == "True",
+            pair=pending_pair,
+            outcome=pending_outcome,
         )
         rows.append(row)
         current = row
+        # The outcome now lives on the row; the next candidate re-seeds it.
+        pending_outcome = None
+
+    # EXECUTED is logged from a separate execution loop, often after other
+    # candidates' rows, so it cannot be attributed by position. Match it to its
+    # DIAG row by pair + direction instead.
+    executed = set()
+    for line in lines:
+        em = EXECUTED_RE.search(line)
+        if em is None:
+            continue
+        # A pyramid add-on that failed still prints "PYRAMID EXECUTED ...
+        # status=ERROR"; that is not a fill for the candidate.
+        if "PYRAMID" in line and "status=OK" not in line:
+            continue
+        executed.add((em.group("pair"), em.group("dir")))
+    for row in rows:
+        if row.pair is not None and (row.pair, row.direction) in executed:
+            row.outcome = "executed"
+
+    # SKIP DUPLICATE is logged from a later loop too (arbitration), so match it by
+    # pair. It never overrides a fill: an executed candidate was not skipped.
+    duplicated = {
+        dm.group("pair")
+        for dm in (DUPLICATE_RE.search(line) for line in lines)
+        if dm is not None
+    }
+    for row in rows:
+        if row.pair in duplicated and row.outcome != "executed":
+            row.outcome = "skipped_other"
+
     return rows, len(lines) + malformed
 
 
@@ -181,6 +248,7 @@ def dedupe(rows: Iterable[DiagRow]) -> Tuple[List[DiagRow], int]:
     dropped = 0
     for row in rows:
         key = (
+            row.pair,
             row.profile,
             row.direction,
             row.timeframe,

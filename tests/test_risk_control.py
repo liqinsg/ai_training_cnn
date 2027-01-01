@@ -3,6 +3,14 @@ import pandas as pd
 import numpy as np
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+# risk_control_v1_1 is a local-only module that was never tracked in git; skip
+# these checks instead of erroring at collection when it is absent.
+pytest.importorskip(
+    "risk_control_v1_1",
+    reason="risk_control_v1_1 is not in the repo — restore it to run these checks",
+)
+
 from risk_control_v1_1 import (
     check_currency_group_limits, check_drawdown_status, 
     pre_entry_gate, STANDARD_28, identify_group

@@ -69,6 +69,59 @@ def logfile(tmp_path):
     return _write
 
 
+def qualified_line(pair, gap=1.14, min_gap=0.25):
+    """The gap-gate line the bot logs for a candidate *before* its DIAG row."""
+    return (
+        f"2026-10-02 07:21:26,100 [INFO] 📈 {pair}: "
+        f"gap={gap:.2f} ≥ {min_gap} — QUALIFIED"
+    )
+
+
+def executed_line(pair, direction, sl=1.0, tp=2.0):
+    """The execution line, logged from the bot's later order-placing loop."""
+    return (
+        f"2026-10-02 07:21:26,325 [INFO] ✅ EXECUTED {pair} {direction} "
+        f"| SL={sl} | TP={tp} | TradeID=42"
+    )
+
+
+def pyramid_line(pair, status, direction="SELL", add_on=5):
+    """The pyramid add-on line: "PYRAMID EXECUTED" whatever the broker said."""
+    return (
+        f"2026-10-02 07:21:26,325 [INFO] 🔺 PYRAMID EXECUTED {pair} {direction} "
+        f"+{add_on} | TradeID=7 status={status}"
+    )
+
+
+def duplicate_in_loop(pair):
+    """SKIP DUPLICATE logged inside the candidate loop, right after the DIAG."""
+    return (
+        f"2026-10-02 07:21:26,400 [INFO] ⏭️ {pair}: owned position already "
+        f"open — SKIP DUPLICATE"
+    )
+
+
+def duplicate_at_arbitration(pair, oanda=None):
+    """SKIP DUPLICATE logged from the arbitration loop, after every candidate."""
+    return (
+        f"2026-10-02 07:21:26,400 [INFO] ⏭️ {pair} ({oanda or pair}): "
+        f"already open — SKIP DUPLICATE"
+    )
+
+
+SKIP_SELL_TREND = (
+    "2026-10-02 07:21:26,200 [INFO] ⏭️ SKIP SELL: 15m TREND MISALIGNED — "
+    "slope -0.000400 > -min_slope -0.000300"
+)
+SKIP_SELL_WEEKLY = (
+    "2026-10-02 07:21:26,200 [INFO] ⏭️ SKIP SELL: COUNTER-TREND vs WEEKLY "
+    "EMA100 — Price above 1.23456"
+)
+REJECT_SCORE = (
+    "2026-10-02 07:21:26,325 [INFO] ➖ REASON: FINAL 19.70 < MIN_CONVICTION=30.00"
+)
+
+
 def test_parses_a_single_row_and_derives_fields(logfile):
     path = logfile([diag_line(-0.0004)])
     rows, seen = A.parse_file(path)
@@ -121,16 +174,167 @@ def test_buy_and_sell_both_parse(logfile):
 def test_outcome_attribution_follows_the_diag_row(logfile):
     path = logfile(
         [
+            qualified_line("USDJPY=X"),
             diag_line(-0.0004),
-            "2026-10-02 07:21:26,132 [INFO] 📈 USDJPY=X: gap=1.14 ≥ 0.25 — QUALIFIED",
-            "2026-10-02 07:21:26,325 [INFO] ✅ EXECUTED USDJPY=X SELL | SL=1.0 | TP=2.0",
+            SKIP_SELL_TREND,
+            qualified_line("EUR_USD"),
             diag_line(-0.0005),
-            "2026-10-02 07:21:26,325 [INFO] ➖ REASON: FINAL 19.70 < MIN_CONVICTION=30.00",
+            SKIP_SELL_WEEKLY,
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    assert rows[0].pair == "USDJPY=X"
+    assert rows[0].outcome == "skipped_trend"
+    assert rows[1].pair == "EUR_USD"
+    assert rows[1].outcome == "skipped_weekly"
+
+
+def test_score_rejection_does_not_leak_onto_an_earlier_row(logfile):
+    """Scoring runs before the trend stage, so a pair rejected on score never
+    emits a DIAG row. Its "REASON" line must not be blamed on the pair above."""
+    path = logfile(
+        [
+            qualified_line("EUR_USD"),
+            diag_line(-0.0004),
+            SKIP_SELL_TREND,
+            qualified_line("GBP_USD"),
+            REJECT_SCORE,
+            "2026-10-02 07:21:26,330 [INFO] ⏭️ MAX_OPEN reached — skipping Steps 1-4",
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    assert [(r.pair, r.outcome) for r in rows] == [("EUR_USD", "skipped_trend")]
+
+
+def test_duplicate_skip_inside_the_loop_is_matched_by_pair(logfile):
+    path = logfile(
+        [
+            qualified_line("EUR_USD"),
+            diag_line(-0.0004),
+            duplicate_in_loop("EUR_USD"),
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    assert rows[0].outcome == "skipped_other"
+
+
+def test_duplicate_skip_at_arbitration_is_matched_by_pair(logfile):
+    """The arbitration loop logs SKIP DUPLICATE after every candidate's rows, so
+    positional attribution would blame the last candidate instead."""
+    path = logfile(
+        [
+            qualified_line("EUR_USD"),
+            diag_line(-0.0004),
+            qualified_line("GBP_USD"),
+            diag_line(-0.0005),
+            duplicate_at_arbitration("EUR_USD"),
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    outcomes = {r.pair: r.outcome for r in rows}
+    assert outcomes == {"EUR_USD": "skipped_other", "GBP_USD": "qualified"}
+
+
+def test_failed_pyramid_is_not_executed(logfile):
+    """A failed add-on logs "PYRAMID EXECUTED ... status=ERROR" — the candidate
+    was skipped, not filled."""
+    path = logfile(
+        [
+            qualified_line("EUR_USD"),
+            diag_line(-0.0004),
+            pyramid_line("EUR_USD", "ERROR"),
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    assert rows[0].outcome == "qualified"
+
+
+def test_successful_pyramid_counts_as_executed(logfile):
+    path = logfile(
+        [
+            qualified_line("EUR_USD"),
+            diag_line(-0.0004),
+            pyramid_line("EUR_USD", "OK"),
         ]
     )
     rows, _ = A.parse_file(path)
     assert rows[0].outcome == "executed"
-    assert rows[1].outcome == "rejected_score"
+
+
+def test_duplicate_does_not_override_an_executed_row(logfile):
+    path = logfile(
+        [
+            qualified_line("EUR_USD"),
+            diag_line(-0.0004),
+            executed_line("EUR_USD", "SELL"),
+            duplicate_at_arbitration("EUR_USD"),
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    assert rows[0].outcome == "executed"
+
+
+def test_next_candidate_does_not_overwrite_the_previous_outcome(logfile):
+    """A QUALIFIED line ends the previous block; its pair seeds the next DIAG row.
+
+    The regression: because every pair logs QUALIFIED *before* its own DIAG row,
+    a scanner that keys off DIAG rows attributes the next pair's QUALIFIED to the
+    previous candidate and loses the real outcome.
+    """
+    path = logfile(
+        [
+            qualified_line("EUR_USD"),
+            diag_line(-0.0004, direction="SELL"),
+            SKIP_SELL_TREND,
+            qualified_line("GBP_USD"),
+            diag_line(-0.0005, direction="BUY"),
+            qualified_line("AUD_USD"),
+            diag_line(-0.0006, direction="SELL"),
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    outcomes = {r.pair: r.outcome for r in rows}
+    assert outcomes == {
+        "EUR_USD": "skipped_trend",
+        "GBP_USD": "qualified",  # passed the gate, nothing else logged yet
+        "AUD_USD": "qualified",
+    }
+
+
+def test_executed_is_matched_by_pair_not_by_position(logfile):
+    """Orders are placed in a later loop, so an EXECUTED line can land after
+    other candidates' DIAG rows. It must attach to its own pair + direction."""
+    path = logfile(
+        [
+            qualified_line("EUR_USD"),
+            diag_line(-0.0004, direction="SELL"),
+            SKIP_SELL_TREND,
+            qualified_line("GBP_USD"),
+            diag_line(-0.0005, direction="BUY"),
+            qualified_line("AUD_USD"),
+            diag_line(-0.0006, direction="SELL"),
+            executed_line("GBP_USD", "BUY"),
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    outcomes = {r.pair: r.outcome for r in rows}
+    assert outcomes == {
+        "EUR_USD": "skipped_trend",
+        "GBP_USD": "executed",
+        "AUD_USD": "qualified",
+    }
+
+
+def test_executed_ignored_when_direction_does_not_match(logfile):
+    path = logfile(
+        [
+            qualified_line("GBP_USD"),
+            diag_line(-0.0005, direction="BUY"),
+            executed_line("GBP_USD", "SELL"),  # wrong direction — not this row
+        ]
+    )
+    rows, _ = A.parse_file(path)
+    assert rows[0].outcome == "qualified"
 
 
 def test_malformed_diag_line_is_counted_not_silently_dropped(logfile):
@@ -212,9 +416,12 @@ def test_main_returns_usage_error_when_no_files(monkeypatch, tmp_path):
 def test_main_end_to_end_on_a_real_shaped_log(logfile, capsys):
     path = logfile(
         [
+            qualified_line("USDJPY=X"),
             diag_line(-0.0004),
-            "✅ EXECUTED USDJPY=X SELL | SL=1.0 | TP=2.0",
+            executed_line("USDJPY=X", "SELL"),
+            qualified_line("EUR_USD"),
             diag_line(-0.0002, price_ok=False),
+            qualified_line("GBP_USD"),
             diag_line(0.0005),
         ]
     )
@@ -224,4 +431,5 @@ def test_main_end_to_end_on_a_real_shaped_log(logfile, capsys):
     assert "LADDER GATE" in out
     assert "target met" in out
     assert "WOULD_FLIP DETAIL" in out
+    assert "executed" in out  # the flip row's outcome is attributed
     assert "consistent:" in out

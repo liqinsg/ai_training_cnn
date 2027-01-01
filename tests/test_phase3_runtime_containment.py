@@ -600,7 +600,9 @@ def test_p3t13_quick_flip_is_ml_independent(bot):
 
     for forbidden in ("strat_engine", "model_wrapper", "ml_init", "generate_signal", "model_p_up"):
         assert forbidden not in region, f"QUICK-FLIP depends on {forbidden}"
-    assert "close_wrap" in region and "_revise_owned_position" in region
+    # [WHIPSAW-FIX 2026-12-25] close_wrap moved out of this block, so the flip
+    # path is now _revise_owned_position only.
+    assert "_revise_owned_position" in region
 
 
 # ─── Entry-authorisation boundary (FROZEN — §4.5) ──────────────────────────

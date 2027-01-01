@@ -124,6 +124,10 @@ from utils.mc_boundary_watch import (
     watch_mc_boundaries,
 )
 from utils.mc_error_reporting import report_mc_refresh_error
+from data_guard import (
+    MIN_REQUIRED_BARS,  # noqa: F401 — documented module floor (见 tests/test_data_guard.py)
+    get_safe_series,
+)
 from config_oanda import (
     # api,
     get_oanda_profile,
@@ -626,8 +630,16 @@ def calculate_ema(series, period):
 
 
 def calculate_ema_slope(ema_series, lookback_bars):
+    # ── 数据边界保护 ── 数据不足时优雅返回，绝不让 .iloc 抛 IndexError。
+    n = 0 if ema_series is None else len(ema_series)
+    if n == 0:
+        log.warning("数据不足：需要 1 根，实际只有 0 根 → 跳过（calculate_ema_slope）")
+        return None, None
+    # 索引范围不硬写：lookback 夹到实际可用长度（数据充足时 lb == lookback_bars，
+    # 计算结果与原实现完全一致）。
+    lb = max(1, min(int(lookback_bars), n))
     ema_now = ema_series.iloc[-1]
-    ema_prev = ema_series.iloc[-lookback_bars]
+    ema_prev = ema_series.iloc[-lb]
     slope_pct = (ema_now - ema_prev) / ema_prev
     return slope_pct, ema_now
 
@@ -894,6 +906,22 @@ def evaluate_trend_and_tp(
     timeframe="H1",
 ):
     cfg = TREND_TP_CONFIG[profile_name]
+
+    # ── 数据边界保护 ── 计算 EMA 斜率至少需要 max(ema_period, slope_lookback)+1 根。
+    # 列缺失 / 数据不足 → 优雅返回「不放行」，避免 df_h1["Close"] 或 iloc 越界崩溃。
+    _min_bars = max(int(cfg["ema_period"]), int(cfg["slope_lookback"])) + 1
+    _close_series = get_safe_series(
+        df_h1,
+        "Close",
+        min_bars=_min_bars,
+        context=f"evaluate_trend_and_tp/{profile_name}/{timeframe}",
+    )
+    if _close_series is None:
+        _have = 0 if df_h1 is None else len(df_h1)
+        reason = f"数据不足 — 需要 ≥{_min_bars} 根，实际 {_have} 根"
+        log.info(f"⏭️ SKIP {timeframe} TREND FILTER: {reason}")
+        return False, 0.0, reason
+
     # TP0 (the ×1 rung) is ATR-sized AT ENTRY and then frozen:
     #     tp0 = clamp(TP_ATR_MULT × ATR_pips, TP_MIN_PIPS)
     # ATR is an ENTRY-distance gauge only — it never moves SL/TP while a
@@ -907,7 +935,7 @@ def evaluate_trend_and_tp(
         f"🔍 {timeframe} TREND FILTER: ema_cross_filter={ema_cross_filter} | profile={profile_name}"
     )
 
-    ema10 = calculate_ema(df_h1["Close"], cfg["ema_period"])
+    ema10 = calculate_ema(_close_series, cfg["ema_period"])
     slope, ema_level = calculate_ema_slope(ema10, cfg["slope_lookback"])
     abs_slope = abs(slope)
     base_min_slope = resolve_min_slope(cfg, profile_name)
@@ -1525,12 +1553,26 @@ log.info(
 # skips it entirely — no compute, no logs.
 D_GATE_EMA_FAST = cfg_bot("D_GATE_EMA_FAST", 20)
 D_GATE_EMA_SLOW = cfg_bot("D_GATE_EMA_SLOW", 50)
+
+
+def derive_confirm_bars(label, fallback=2):
+    """Parse a D_GATE_CONFIRM label into a confirm-bar count.
+
+    "2H1" means "2 confirming H1 closes" → 2. Only the leading integer before
+    the timeframe suffix counts; joining every digit would turn "2H1" into 21
+    and silently require 21 confirming bars (surfaced as Tail(21) in the DIAG).
+    """
+    try:
+        return int(str(label).strip().lower().split("h")[0])
+    except (TypeError, ValueError):
+        return fallback
+
+
 # D_GATE_CONFIRM is a human label like "2H1" → 2 consecutive H1 closes.
 # Fall back to the legacy numeric D_GATE_CONFIRM_BARS key when absent.
-try:
-    D_GATE_CONFIRM_BARS = int(str(D_GATE_CONFIRM).strip().lower().split("h")[0])
-except (TypeError, ValueError):
-    D_GATE_CONFIRM_BARS = cfg_bot("D_GATE_CONFIRM_BARS", 2)
+D_GATE_CONFIRM_BARS = derive_confirm_bars(
+    D_GATE_CONFIRM, cfg_bot("D_GATE_CONFIRM_BARS", 2)
+)
 # D_GATE_BUFFER_PCT is in percent (0.15) → convert to a fraction (0.0015).
 D_GATE_MIN_BUFFER_PCT = D_GATE_BUFFER_PCT / 100.0
 D_GATE_DIRECTIONS: dict[str, str] = {}  # populated in main(), keyed by yahoo pair

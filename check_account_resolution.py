@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Offline test of account-ID resolution. Does NOT import or run the bot."""
+"""Offline test of account-ID resolution. Does NOT import or run the bot.
+
+Manual script, not a pytest test: it exits with sys.exit() at import time, so it
+is deliberately named check_*.py to stay out of pytest's collection.
+Run:  python check_account_resolution.py
+"""
 import sys
 import config_bot as C
 
