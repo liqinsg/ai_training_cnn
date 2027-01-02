@@ -203,13 +203,13 @@ def test_live_gate_drops_non_consensus(provider):
 
 
 # ── 报告戳 ──────────────────────────────────────────────────────────────────
-def _replay_consensus_off(provider, universe):
+def _replay_consensus_off(provider, universe, signals=None):
     """在观测模式下回放（bot 返回 numpy 标量 → 校验原生化）。"""
     _bot = rp._load_bot()
     saved = _bot.REQUIRE_DIRECTION_CONSENSUS
     _bot.REQUIRE_DIRECTION_CONSENSUS = False
     try:
-        return rp.replay_as_of(AS_OF, provider, signals=None, universe=universe)
+        return rp.replay_as_of(AS_OF, provider, signals=signals, universe=universe)
     finally:
         _bot.REQUIRE_DIRECTION_CONSENSUS = saved
 
@@ -231,3 +231,56 @@ def test_report_marks_observation_and_partial(provider):
     assert "PARTIAL" in md
     assert "OBSERVATION" in md
     assert "gap_raw 分布" in md
+
+
+# ── per-as-of signals sidecar（Claude 第 5 条：按 as-of 取值） ──────────────
+def test_index_signals_normalizes_asof_to_utc():
+    idx = rp.index_signals(
+        {"EUR_USD": {"2026-12-31T00:00:00Z": {"xgb_prob": 0.7, "mc_pct_up": 60.0}}}
+    )
+    # Z 写法归一到同一 UTC 键，可被 datetime as_of 命中。
+    assert rp.lookup_signals(idx, AS_OF, "EUR_USD") == {"xgb_prob": 0.7, "mc_pct_up": 60.0}
+
+
+def test_index_signals_tolerates_offset_and_naive():
+    idx = rp.index_signals(
+        {
+            "EUR_USD": {"2026-12-31T08:00:00+08:00": {"xgb_prob": 0.4}},  # == 00:00Z
+            "NZD_CAD": {"2026-12-31T00:00:00": {"xgb_prob": 0.2}},       # naive → UTC
+        }
+    )
+    assert rp.lookup_signals(idx, AS_OF, "EUR_USD")["xgb_prob"] == 0.4
+    assert rp.lookup_signals(idx, AS_OF, "NZD_CAD")["xgb_prob"] == 0.2
+
+
+def test_index_signals_skips_malformed():
+    idx = rp.index_signals(
+        {
+            "EUR_USD": {"not-a-date": {"xgb_prob": 0.5}},      # 坏时间戳 → 跳过
+            "AUD_USD": "not-a-dict",                            # 非 dict → 跳过
+            "NZD_CAD": {"2026-12-31T00:00:00Z": "nope"},       # 值非 dict → 跳过
+        }
+    )
+    assert idx == {}
+    assert rp.index_signals(None) == {}
+    assert rp.lookup_signals({}, AS_OF, "EUR_USD") == {}
+
+
+def test_replay_signals_scoped_per_asof(provider):
+    # sidecar 只覆盖 EUR_USD 在本 as-of 的 X/M；其它对走 bot missing 默认。
+    sig = {"EUR_USD": {AS_OF.isoformat(): {"xgb_prob": 0.7, "mc_pct_up": 60.0}}}
+    records = _replay_consensus_off(provider, ["EUR_USD", "NZD_CAD"], signals=sig)
+    by = {r["pair"]: r for r in records}
+    assert by["EUR_USD"]["xgb_source"] == "SIDECAR"
+    assert by["EUR_USD"]["mc_source"] == "SIDECAR"
+    assert by["NZD_CAD"]["xgb_source"] == "SYNTHETIC"
+    assert by["NZD_CAD"]["mc_source"] == "DEFAULT50"
+
+
+def test_replay_signals_wrong_asof_falls_back(provider):
+    # sidecar 的键是别的时点 → 本 as-of 不命中 → 回落默认。这**正是**按 as-of 取值
+    # 的关键：旧实现每对只有一组值、会套用到所有历史时点。
+    sig = {"EUR_USD": {"2026-12-30T00:00:00+00:00": {"xgb_prob": 0.7, "mc_pct_up": 60.0}}}
+    records = _replay_consensus_off(provider, ["EUR_USD"], signals=sig)
+    assert records[0]["xgb_source"] == "SYNTHETIC"
+    assert records[0]["mc_source"] == "DEFAULT50"

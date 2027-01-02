@@ -19,9 +19,10 @@
   4. ``M_RAW`` / ``RG`` / FINAL 达标率
 
 前置信（任务书 §1.4）：``[ML-STATE]`` 须为 AVAILABLE。本骨架把 X（``xgb_prob``）/
-M（``mc_pct_up``）做成**可选注入**（``--signals`` sidecar，pair→{xgb_prob, mc_pct_up}）；
-缺省时走 bot 自身的 missing 行为，并在报告顶部打 ``PARTIAL (X/M synthetic)`` 戳。
-接入真实 as-of XGB / 历史 MC bundle 对齐是 P3 的下一步（不改主代码）。
+M（``mc_pct_up``）做成**可选注入**（``--signals`` sidecar，**逐对逐 as-of** 对齐，
+契约见 ``index_signals``）；缺省时走 bot 自身的 missing 行为，并在报告顶部打
+``PARTIAL (X/M synthetic)`` 戳。接入真实 as-of XGB / 历史 MC bundle 对齐是 P3 的
+下一步（不改主代码）。
 
 纪律：一份主代码、单一事实来源 ``EVAL_UNIVERSE``；``--provider mock`` 仅供离线自测。
 回滚 = 删产物，不动主代码。
@@ -116,6 +117,42 @@ _GRAN_MINUTES = {
 def _parse_dt(s: str) -> datetime:
     """OANDA 时间戳（可含纳秒 + ``Z``）→ tz-aware ``datetime``。"""
     return pd.to_datetime(s, utc=True).to_pydatetime()
+
+
+def _norm_asof(dt: datetime) -> datetime:
+    """归一到 UTC，用于 sidecar 键匹配（容忍 ``Z`` / ``+00:00`` / 无时区）。"""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def index_signals(signals: Optional[Dict[str, Any]]) -> Dict[Any, Dict[str, float]]:
+    """``--signals`` sidecar → ``{(as_of_utc, pair): {xgb_prob, mc_pct_up}}``。
+
+    契约（影子 XGB/MC bundle）：``{pair: {as_of_iso: {xgb_prob, mc_pct_up}}}``。每个
+    真实 as-of 取它**那一刻**的 XGB/MC，逐对逐时点对齐；缺项即回落 bot 的 missing
+    默认（报告打 ``SYNTHETIC`` / ``DEFAULT50``）。键按 UTC 归一，容忍 ``Z``/``+00:00``。
+    """
+    idx: Dict[Any, Dict[str, float]] = {}
+    for pair, per_asof in (signals or {}).items():
+        if not isinstance(per_asof, dict):
+            continue
+        for asof_iso, vals in per_asof.items():
+            if not isinstance(vals, dict):
+                continue
+            try:
+                key = (_norm_asof(_parse_dt(str(asof_iso))), pair)
+            except (TypeError, ValueError):
+                continue
+            idx[key] = vals
+    return idx
+
+
+def lookup_signals(
+    idx: Dict[Any, Dict[str, float]], as_of: datetime, pair: str
+) -> Dict[str, float]:
+    """按 as-of + pair 取该时点的注入值；无则空 dict（→ bot missing 默认）。"""
+    return idx.get((_norm_asof(as_of), pair), {}) or {}
 
 
 def _drop_unfinished(candles: List[dict], granularity: str, end: datetime) -> List[dict]:
@@ -257,16 +294,21 @@ def compute_strength(fetch_fn: Callable[[str, str, int], List[dict]]) -> Dict[st
 def replay_as_of(
     as_of: datetime,
     provider: CandleProvider,
-    signals: Optional[Dict[str, Dict[str, float]]] = None,
+    signals: Optional[Dict[str, Any]] = None,
     universe: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """回放一个 as-of 时刻：每对 record 含 gap_raw + 六分量 + FINAL。"""
+    """回放一个 as-of 时刻：每对 record 含 gap_raw + 六分量 + FINAL。
+
+    ``signals`` 契约（见 ``index_signals``）：``{pair: {as_of_iso: {xgb_prob, mc_pct_up}}}``，
+    按当前 ``as_of`` 取值；缺项走 bot missing 默认。
+    """
     bot = _load_bot()
     from utils.entry_arbitration import strength_gap
 
     pairs = list(universe if universe is not None else _eval_universe())
     fetch = provider.bind(as_of)
     scores = compute_strength(fetch)
+    sig_idx = index_signals(signals)  # 逐对逐时点索引；缺项回落 bot missing 默认
 
     records: List[Dict[str, Any]] = []
     for oanda in pairs:
@@ -306,7 +348,7 @@ def replay_as_of(
         adx_val = float(df.iloc[-1].get("adx", -1.0))
         closes = df["Close"].dropna().reset_index(drop=True) if "Close" in df else None
 
-        sig = (signals or {}).get(oanda, {})
+        sig = lookup_signals(sig_idx, as_of, oanda)
         xgb_prob = sig.get("xgb_prob")
         mc_pct_up = sig.get("mc_pct_up")
 
@@ -496,7 +538,7 @@ def run(
     window_end: datetime,
     step_hours: float,
     provider_kind: str,
-    signals: Optional[Dict[str, Dict[str, float]]],
+    signals: Optional[Dict[str, Any]],
     universe: Optional[List[str]] = None,
     consensus_off: bool = False,
 ) -> tuple:
@@ -528,7 +570,8 @@ def main() -> int:
     ap.add_argument("--window-start", default=DEFAULT_WINDOW_START)
     ap.add_argument("--window-end", default=None)
     ap.add_argument("--step-hours", type=float, default=DEFAULT_STEP_HOURS)
-    ap.add_argument("--signals", default=None, help="pair→{xgb_prob, mc_pct_up} JSON sidecar")
+    ap.add_argument("--signals", default=None,
+                    help="as-of XGB/MC sidecar JSON：{pair: {as_of_iso: {xgb_prob, mc_pct_up}}}")
     ap.add_argument("--consensus-off", action="store_true",
                     help="观察模式：绕过共识门以取 28 对完整分量分布（非实盘 gate）")
     ap.add_argument("--out-dir", default=str(OUT_DIR))
